@@ -24,9 +24,10 @@ def node(value, timeout=60):
         if "<?xml" in xml and "</hierarchy>" in xml:
             tree = ET.fromstring(xml[xml.index("<?xml"):xml.index("</hierarchy>")+12])
             last = [n.get("text") for n in tree.iter("node") if n.get("text")]
-            for n in tree.iter("node"):
-                if value in (n.get("text"), n.get("content-desc")) and n.get("enabled") == "true":
-                    return list(map(int, re.findall(r"\d+", n.get("bounds"))))
+            for field in ("content-desc", "text"):
+                for n in tree.iter("node"):
+                    if value == n.get(field) and n.get("enabled") == "true":
+                        return list(map(int, re.findall(r"\d+", n.get("bounds"))))
         time.sleep(.5)
     raise RuntimeError(f"Missing enabled control {value}: {last}")
 
@@ -61,6 +62,7 @@ def run(root):
             adb("shell","input","swipe",(l+r)//2,(t+b)//2-(b-t)//4,
                 r-(r-l)//8,(t+b)//2+(b-t)//4,400)
             tap("Apply & monitor")
+            (root/"monitor.png").write_bytes(subprocess.check_output(["adb","exec-out","screencap","-p"],timeout=20))
             deadline = time.monotonic()+165
             while time.monotonic()<deadline:
                 if process.poll() is not None:
