@@ -1,0 +1,42 @@
+name: Android camera to Linux recording
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  camera:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install recorder and run integration tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+      - name: Install emulator image and build APK from source
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "system-images;android-35;google_apis;x86_64" "emulator"
+          python android/build.py
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n motion -k "system-images;android-35;google_apis;x86_64" --force
+      - name: Exercise the installed camera app
+        shell: bash
+        run: |
+          sudo chmod a+rw /dev/kvm
+          ffmpeg -v error -stream_loop 4 -i examples/zone-demo.mp4 -t 220 -c copy /tmp/camera.mp4
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          "$ANDROID_HOME/emulator/emulator" -avd motion -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back videofile:/tmp/camera.mp4 -camera-front none > /tmp/emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" || true' EXIT
+          timeout 240 adb wait-for-device
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell input keyevent 82
+          python tests/emulator_check.py
+      - name: Show diagnostics on failure
+        if: failure()
+        run: |
+          tail -80 /tmp/emulator.log || true
+          tail -100 demo-recordings/receiver.log || true
