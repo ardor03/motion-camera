@@ -24,6 +24,13 @@ def node(value, timeout=60):
         if "<?xml" in xml and "</hierarchy>" in xml:
             tree = ET.fromstring(xml[xml.index("<?xml"):xml.index("</hierarchy>")+12])
             last = [n.get("text") for n in tree.iter("node") if n.get("text")]
+            # A cold, software-rendered emulator can show a system-process ANR
+            # during boot. Allow that process to recover. App ANRs still fail.
+            if "Process system isn't responding" in last and "Wait" in last:
+                wait = next(n for n in tree.iter("node") if n.get("text") == "Wait")
+                l,t,r,b = map(int, re.findall(r"\d+", wait.get("bounds")))
+                adb("shell","input","tap",(l+r)//2,(t+b)//2)
+                continue
             for field in ("content-desc", "text"):
                 for n in tree.iter("node"):
                     if value == n.get(field) and n.get("enabled") == "true":
@@ -46,17 +53,17 @@ def run(root):
         try:
             adb("install","-r","android/MotionCamera.apk")
             adb("shell","pm","grant","io.motioncamera.phone","android.permission.CAMERA")
-            adb("shell","wm","size","1080x2160")
-            adb("shell","wm","density","360")
+            adb("shell","wm","size","720x1440")
+            adb("shell","wm","density","240")
+            adb("shell","settings","put","secure","show_ime_with_hard_keyboard","0")
             adb("shell","am","start","-n","io.motioncamera.phone/.MonitorActivity")
             tap("Linux receiver")
             adb("shell","input","text","10.0.2.2:8765")
-            adb("shell","input","keyevent","4")
             tap("Pairing key")
             adb("shell","input","text","integration123")
-            adb("shell","input","keyevent","4")
             tap("Connect camera")
             node("Preview",90)
+            print("Receiver preview reached the installed Android app", flush=True)
             l,t,r,b = node("Camera preview and detection zone")
             # Stay inside the aspect-fitted camera image and select its right side.
             adb("shell","input","swipe",(l+r)//2,(t+b)//2-(b-t)//4,
@@ -83,6 +90,9 @@ def run(root):
                     return
                 time.sleep(2)
             raise AssertionError("No complete motion event within the test window")
+        except Exception:
+            print(adb("logcat","-d","-t","220","AndroidRuntime:E","CameraService:E","MediaCodec:E","*:S"))
+            raise
         finally:
             process.terminate()
             process.wait(timeout=10)
