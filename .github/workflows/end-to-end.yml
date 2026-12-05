@@ -21,11 +21,19 @@ jobs:
           python -m unittest discover -s tests -v
       - name: Install emulator image and build APK from source
         run: |
+          # Hosted runners include native toolchains. This app is Java-only.
+          for ndk in "$ANDROID_HOME"/ndk/*; do
+            if [ -d "$ndk" ]; then
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --uninstall "ndk;$(basename "$ndk")"
+            fi
+          done
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "system-images;android-35;google_apis;x86_64" "emulator"
-          python android/build.py
+          python android/build.py --output /tmp/rebuilt-camera.apk
           mkdir -p "$ANDROID_AVD_HOME"
           "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n motion --device pixel_2 -p "$ANDROID_AVD_HOME/motion.avd" -k "system-images;android-35;google_apis;x86_64" --force
           test -s "$ANDROID_AVD_HOME/motion.avd/config.ini"
+          sed -i '/^disk.dataPartition.size[[:space:]]*=/d' "$ANDROID_AVD_HOME/motion.avd/config.ini"
+          echo 'disk.dataPartition.size=2G' >> "$ANDROID_AVD_HOME/motion.avd/config.ini"
           printf 'avd.ini.encoding=UTF-8\npath=%s/motion.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/motion.ini"
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx motion
       - name: Exercise the installed camera app
