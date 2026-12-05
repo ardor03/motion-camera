@@ -39,3 +39,9 @@ All seven automated tests and the separate command-line check ran on Windows. Th
 ### 5. Prepared the GitHub setup guide
 
 Embedded two screenshots extracted from the synthetic input and the exported clip. Included the matching H.264 demo, Linux setup commands, an RTSP example and an SQLite result check. Replayed the bundled demo in a fresh output directory and confirmed one complete event from 6.00 to 38.00 seconds. All seven tests passed again on Windows.
+
+### 6. Implemented the native phone-to-Linux workflow
+
+Added a signed Android APK, Camera2 capture and foreground service, H.264 chunk writer, bounded retry queue, receiver-backed preview and touch zone selection. Added a paired single-camera Linux receiver with history buffering, zone acknowledgment, event indexing, idle timeout, discontinuity handling, disk reserve and interrupted-event recovery. The native path uses direct HTTP on a trusted LAN. The existing file and RTSP routes remain available.
+
+Built for Android API 26+ with Android SDK 35 and verified APK v2/v3 signing. Ran eleven tests locally, including the real Java upload client over a socket, a rejected key, a dropped segment and a receiver restart. The test client received the preview and produced a frame-matched full recording from 6 to 38 seconds. Added a Linux/Android emulator hardware-path check and documented installation, pairing, recording and troubleshooting. Physical-phone testing and an overnight run require deployment hardware.

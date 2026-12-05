@@ -74,16 +74,19 @@ class Archive:
             requested_start REAL, requested_end REAL, actual_start REAL, actual_end REAL,
             complete INTEGER, clip TEXT)""")
 
-    def save(self, event):
+    def save(self, event, clip_id=None):
         segments = [s for s in self.segments if s.end > event.start and s.start < event.end]
         if not segments:
             raise RuntimeError("Buffered footage for an active event is missing")
-        clip_id = uuid.uuid4().hex
+        clip_id = clip_id or uuid.uuid4().hex
+        if self.db.execute("SELECT 1 FROM events WHERE id=?", (clip_id,)).fetchone():
+            return
         manifest = self.session / "concat.txt"
         # Paths originate from the fixed numeric segment template.
-        manifest.write_text("".join(f"file '{s.path.name}'\n" for s in segments), encoding="ascii")
+        manifest.write_text("".join(f"file '{s.path.name}'\nduration {s.end-s.start:.6f}\n"
+                                    for s in segments), encoding="ascii")
         temp = self.session / f"{clip_id}.mp4"
-        subprocess.run([self.ffmpeg, "-nostdin", "-loglevel", "error", "-f", "concat",
+        subprocess.run([self.ffmpeg, "-y", "-nostdin", "-loglevel", "error", "-f", "concat",
                         "-safe", "1", "-i", manifest.name, "-map", "0:v:0", "-c", "copy",
                         "-movflags", "+faststart", temp.name], cwd=self.session, check=True)
         with av.open(str(temp)) as media:

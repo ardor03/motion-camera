@@ -1,89 +1,78 @@
-# Motion camera recorder
+# Motion Camera
 
-Watch one part of a camera feed and keep the full frame when something moves. The recorder saves from **15 seconds before the first detected movement through 15 seconds after the last**. Movement during the quiet period extends the same clip.
-
-This release contains the recording worker. It accepts an H.264 file or an existing RTSP feed. You select the detection zone on the command line. The Android camera publisher and touch-based zone editor are planned.
-
-## See what triggers a recording
-
-These screenshots come from the included 45-second synthetic video and the MP4 produced by the recorder. The demo watches the **right half** of the frame.
-
-| Outside the zone at 5.5 s | Inside the zone at 22 s |
-| --- | --- |
-| ![Source frame showing a white box on the left, outside the watched area](docs/screenshots/outside-zone.png) | ![Exported clip frame showing a white box on the right, inside the watched area](docs/screenshots/saved-event.png) |
-| The left-hand box produces no event. | The right-hand box triggers one full-frame clip. |
-
-In the reference run, the detector saw movement from **21.07 to 22.93 seconds**. The saved clip covers **6.00 to 38.00 seconds** of the source. The slight extra footage comes from cutting at video keyframes.
+Use an Android phone as a stationary camera and a Linux computer as the recorder. Draw a rectangle on the phone to choose which movement triggers a clip. Each MP4 keeps the full camera frame, starting **15 seconds before the first detected movement** and ending **15 seconds after the last**. Another movement within the quiet period extends the same clip.
 
 ## Set up on Linux
 
-The commands below target Ubuntu 24.04 with Python 3.12. On another distribution, install Python 3.12 with venv support and FFmpeg with the segment and concat formats. The test suite also needs the libx264 encoder.
-
-1. Install the system tools.
-
-   ~~~sh
-   sudo apt update
-   sudo apt install git python3.12 python3.12-venv ffmpeg sqlite3
-   ~~~
-
-2. Clone this repository and open its root directory.
-
-   ~~~sh
-   git clone https://github.com/ardor03/motion-camera.git
-   cd motion-camera
-   ~~~
-
-3. Create an isolated Python environment and install the recorder dependencies.
-
-   ~~~sh
-   python3.12 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install -r requirements.txt
-   python recorder.py --help
-   ~~~
-
-4. Run the included demo from the repository root. Use a fresh output directory for a single-event result.
-
-   ~~~sh
-   python recorder.py examples/zone-demo.mp4 --output demo-recordings --zone 0.5 0 1 1
-   ~~~
-
-5. Inspect the event and open the MP4 at the returned path under the output directory.
-
-   ~~~sh
-   sqlite3 -header -column demo-recordings/events.sqlite3 \
-     'SELECT round(first_motion,2) AS onset, round(last_motion,2) AS last_motion, actual_start, actual_end, complete, clip FROM events;'
-   ~~~
-
-   Expect one row, with `complete` equal to 1. The timestamps are seconds from the start of the source. MP4s are stored in `demo-recordings/clips/`. Running the same input again appends another event.
-
-## Use a camera feed
-
-Once an H.264 camera or publisher is available through MediaMTX or another RTSP server, substitute its stream address for the demo file. This example reads a stream already available on the Linux machine.
+Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8765. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
 
 ~~~sh
-python recorder.py rtsp://127.0.0.1:8554/camera --output recordings --zone 0.5 0 1 1
+sudo apt update
+sudo apt install git python3.12 python3.12-venv ffmpeg sqlite3
+git clone https://github.com/ardor03/motion-camera.git
+cd motion-camera
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+hostname -I
+python receiver.py --output recordings
 ~~~
 
-Use a stationary camera. Start with 720p at 15 fps and 2 Mbps, continuous timestamps, closed GOPs, no B-frames and a keyframe about once per second. RTSP ingest uses TCP. Provide the desired orientation in the encoded pixels.
+For an existing checkout, run `git pull --ff-only` first. Keep the receiver running. It prints its port and a pairing key, saved in `recordings/.pairing-key` for future launches. From the output of `hostname -I`, choose the address reachable on the phone's Wi-Fi network. If the Linux firewall is active, permit inbound TCP 8765 from the phone's IP. Guest Wi-Fi with client isolation can block this connection.
 
-| Setting | Meaning |
-| --- | --- |
-| `--zone LEFT TOP RIGHT BOTTOM` | Fractions of the encoded image measured from the top left. For the right half, use `0.5 0 1 1`. Omit this option to watch the full frame. |
-| `--min-area 45` | Minimum moving contour area in analysis pixels. Lower it to detect smaller movement and check for false triggers. |
-| `--output recordings` | Directory for buffered segments, saved clips and the SQLite index. |
-| `--ffmpeg /path/to/ffmpeg` | Select an FFmpeg binary when it is outside PATH. The `FFMPEG` environment variable also works for the recorder and tests. |
+## Install and connect the phone
 
-## Recording behavior and verification
-
-The worker analyzes each completed segment, learns the background for two seconds, and requires two consecutive positive observations to confirm motion. It keeps about 30 seconds of idle history. If a recording begins near startup or the source ends early, the index records the available bounds and flags the clip as partial.
+1. On Android 8 or later, sign in to GitHub with access to this repository and open [MotionCamera.apk](android/MotionCamera.apk). Download the raw file and install it. Android may ask you to allow installs from the browser or Files app. Alternatively, with a USB debugging connection, run `adb install -r android/MotionCamera.apk` from the cloned repository.
+2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8765`, and the pairing key printed on Linux. Tap **Connect camera** and grant camera permission.
+3. Wait for **Preview**. This image has traveled from the phone camera to the Linux receiver and back. It refreshes about once per encoded segment. Mount the phone so the saved view has the orientation you want.
+4. Drag across the preview and tap **Apply & monitor**. To watch the entire image, tap **Full frame** and then **Apply & monitor**. The status shows when the receiver acknowledges the selection. The app starts in preview mode on each new connection.
+5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in `recordings/clips/`. The foreground camera service keeps capturing when the activity is hidden. **Disconnect camera** and the notification's **Stop** action finish the session.
 
 ~~~sh
+sqlite3 -header -column recordings/events.sqlite3 \
+  'SELECT round(first_motion,2) AS onset, round(last_motion,2) AS last_motion, actual_start, actual_end, complete, clip FROM events ORDER BY rowid DESC LIMIT 5;'
+~~~
+
+Times in the index are capture seconds relative to the phone's streaming session. Keyframes can add footage at either boundary. Startup, a changed zone, missing uploads or disconnection can shorten the available interval. A partial event has `complete=0`.
+
+## See what triggers a recording
+
+The included synthetic example watches the right half of the image.
+
+| Outside the zone at 5.5 s | Inside the zone at 22 s |
+| --- | --- |
+| ![Source frame showing a white box outside the monitored right half](docs/screenshots/outside-zone.png) | ![Exported clip showing the box inside the monitored right half](docs/screenshots/saved-event.png) |
+| The left-hand box produces no event. | The right-hand box produces one full-frame clip covering 6 to 38 seconds. |
+
+## Recording and recovery
+
+The phone uses Camera2, hardware-compatible H.264 encoding up to 720p, and independently decodable MP4 segments. Linux keeps approximately 30 seconds of recent history, analyzes the selected region with OpenCV and publishes clips with FFmpeg. The phone retries interrupted uploads with a bounded queue. The receiver splits the session at gaps, closes idle sessions after 20 seconds, and recovers acknowledged active events after a restart. After a zone change the background detector warms up again. The receiver stops accepting video at its configured disk reserve (256 MiB by default). Manage retention of completed clips on the Linux machine.
+
+| Symptom | What to check |
+| --- | --- |
+| Reconnecting or no preview | Verify the receiver is running, the phone can reach the Linux LAN address and port, and both devices share a routable network. |
+| Pairing key rejected | Re-enter the key from the receiver using the same output directory. |
+| No saved clip | Tap **Apply & monitor**, allow detector warm-up, and leave the zone quiet for 15 seconds after motion. Use a fresh test with larger movement or lower `--min-area`. |
+| Short clip after an interruption | Compare requested and actual bounds in SQLite. Dropped segments start a new history buffer. |
+
+## File and RTSP inputs
+
+The standalone worker also accepts an existing RTSP feed or a video file. The following commands watch the right half. Omit `--zone` to watch the full image.
+
+~~~sh
+python recorder.py examples/zone-demo.mp4 --output demo-recordings --zone 0.5 0 1 1
+python recorder.py rtsp://127.0.0.1:8554/camera --output rtsp-recordings --zone 0.5 0 1 1
+~~~
+
+## Build and verify
+
+The included APK is signed for sideloading. To rebuild it, install JDK 17 or later, Android SDK platform 35 and Build Tools 35.0.0, set `ANDROID_HOME`, then run the following from the repository root. The build script generates a local development signing key under `android/.local/`. Android requires the same signing key for an in-place upgrade.
+
+~~~sh
+python android/build.py
 python -m unittest discover -s tests -v
 ~~~
 
-The seven tests cover timing around the quiet deadline, zone filtering, overlapping clips and partial footage. The media tests generate H.264 inputs and compare each exported frame with its source frame. The suite and bundled demo have been verified on Windows. Target Linux hardware, live phone streaming and a 24-hour unattended run still need validation.
+The suite includes an integration test that uses the same Java upload client as the Android app, checks the JPEG preview response and compares every decoded frame of the resulting clip with the source. A JDK enables that test. The [Android-to-Linux workflow](.github/workflows/end-to-end.yml) also installs the app on an Android emulator with a video-backed camera and drives the pairing and rectangle-selection UI. Physical-device and overnight checks are separate.
 
-Automatic reconnection, crash recovery, retention limits and free-space checks are pending. For supervised trials, monitor disk usage and check stream continuity.
-
-[Implementation log](IMPLEMENTATION-LOG.md) · [Implementation plan (PDF)](docs/implementation-plan.pdf)
+[Implementation log](IMPLEMENTATION-LOG.md) · [Original implementation plan (PDF)](docs/implementation-plan.pdf)
