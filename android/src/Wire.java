@@ -1,0 +1,79 @@
+package io.motioncamera.phone;
+
+import java.io.*;
+import java.net.*;
+import java.util.UUID;
+
+/** The Android uploader and the cross-platform integration test use the same protocol client. */
+public final class Wire {
+    private final String address, token;
+    private final String session = UUID.randomUUID().toString().replace("-", "");
+
+    public Wire(String address, String token) {
+        this.address = address;
+        this.token = token;
+    }
+
+    public static final class Reply {
+        public final String status;
+        public final byte[] preview;
+        Reply(String status, byte[] preview) { this.status = status; this.preview = preview; }
+    }
+
+    public static final class HttpError extends IOException {
+        public final int code;
+        HttpError(int code, String msg) { super("Receiver " + code + ": " + msg); this.code = code; }
+    }
+
+    private HttpURLConnection connection(String suffix) throws IOException {
+        HttpURLConnection c = (HttpURLConnection)new URL(address + "/camera/" + session + "/" + suffix).openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setConnectTimeout(3500);
+        c.setReadTimeout(10000);
+        c.setRequestMethod("POST");
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setDoOutput(true);
+        return c;
+    }
+
+    private static byte[] read(InputStream input, int limit) throws IOException {
+        if (input == null) return new byte[0];
+        try (InputStream in = input; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (out.size()+n > limit) throw new IOException("Receiver response too large");
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    public Reply send(long seq, long startUs, long endUs, String zone, File video) throws IOException {
+        HttpURLConnection c = connection(Long.toString(seq));
+        try {
+            c.setFixedLengthStreamingMode(video.length());
+            c.setRequestProperty("Content-Type", "video/mp4");
+            c.setRequestProperty("X-Start-Us", Long.toString(startUs));
+            c.setRequestProperty("X-End-Us", Long.toString(endUs));
+            c.setRequestProperty("X-Zone", zone);
+            try (InputStream in = new FileInputStream(video); OutputStream out = c.getOutputStream()) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+            int code = c.getResponseCode();
+            if (code != 200) throw new HttpError(code, new String(read(c.getErrorStream(), 512), "UTF-8"));
+            return new Reply(c.getHeaderField("X-Camera-Status"), read(c.getInputStream(), 512000));
+        } finally { c.disconnect(); }
+    }
+
+    public void end() throws IOException {
+        HttpURLConnection c = connection("end");
+        try {
+            c.setFixedLengthStreamingMode(0);
+            c.getOutputStream().close();
+            if (c.getResponseCode() != 200) throw new IOException("Could not close camera session");
+        } finally { c.disconnect(); }
+    }
+}
