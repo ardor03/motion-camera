@@ -1,0 +1,2 @@
+av==19.0.2
+opencv-python-headless==5.1.0.95
