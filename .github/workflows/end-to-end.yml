@@ -44,8 +44,11 @@ jobs:
           sudo udevadm settle
           sudo chmod a+rw /dev/video0
           ls -l /dev/video0
-          /usr/bin/ffmpeg -nostdin -loglevel warning -re -stream_loop -1 -i examples/zone-demo.mp4 \
-            -vf scale=640:480 -pix_fmt yuyv422 -f v4l2 /dev/video0 >/tmp/fixture.log 2>&1 &
+          # Center the stimulus so its right half stays in the selected region
+          # after a virtual camera mirrors or rotates the image.
+          /usr/bin/ffmpeg -nostdin -loglevel warning -re -f lavfi -i color=c=gray:s=640x480:r=15 \
+            -vf "drawbox=x=230:y=150:w=180:h=180:color=white:t=fill:enable='between(mod(t,45),21,24)'" \
+            -pix_fmt yuyv422 -f v4l2 /dev/video0 >/tmp/fixture.log 2>&1 &
           fixture_pid=$!
           for i in $(seq 1 15); do
             kill -0 "$fixture_pid"
@@ -93,5 +96,6 @@ jobs:
           path: |
             demo-recordings/camera.log
             demo-recordings/camera-state.txt
+            demo-recordings/monitor.png
             /tmp/emulator.log
             /tmp/fixture.log
