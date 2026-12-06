@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import av
+import numpy as np
 
 
 def adb(*args):
@@ -71,6 +72,7 @@ def run(root):
             tap("Apply & monitor")
             (root/"monitor.png").write_bytes(subprocess.check_output(["adb","exec-out","screencap","-p"],timeout=20))
             deadline = time.monotonic()+165
+            inspected = set()
             while time.monotonic()<deadline:
                 if process.poll() is not None:
                     raise RuntimeError("Receiver exited")
@@ -88,9 +90,31 @@ def run(root):
                           f"event {onset:.2f}..{last:.2f}, clip {start:.2f}..{end:.2f}", flush=True)
                     tap("Disconnect camera")
                     return
+                # Inspect a completed segment while it is still in the rolling buffer.
+                paths = sorted((root/"phone-buffer").glob("*/s-*.mp4"))
+                if paths and paths[-1] not in inspected:
+                    path = paths[-1]
+                    inspected.add(path)
+                    with av.open(str(path)) as sample:
+                        gray = next(sample.decode(video=0)).to_ndarray(format="gray")
+                    yy, xx = np.where(gray > 150)
+                    bright = (int(xx.min()),int(yy.min()),int(xx.max()),int(yy.max())) if xx.size else None
+                    print("Camera sample",path.name,"mean",round(float(gray.mean()),1),"bright box",bright,flush=True)
                 time.sleep(2)
             raise AssertionError("No complete motion event within the test window")
         except Exception:
+            ui=adb("exec-out","uiautomator","dump","/dev/tty")
+            if "<?xml" in ui and "</hierarchy>" in ui:
+                tree=ET.fromstring(ui[ui.index("<?xml"):ui.index("</hierarchy>")+12])
+                print("Phone status:", [n.get("text") for n in tree.iter("node")
+                                        if n.get("class")=="android.widget.TextView" and n.get("text")])
+            if (root/"events.sqlite3").exists():
+                with sqlite3.connect(root/"events.sqlite3") as db:
+                    print("Saved events:", db.execute(
+                        "SELECT zone,first_motion,last_motion,actual_start,actual_end,complete FROM events"
+                    ).fetchall(), flush=True)
+            segments = sorted((root/"phone-buffer").glob("*/s-*.mp4"))
+            print("Buffered segments:", len(segments), [s.name for s in segments[-4:]], flush=True)
             (root/"camera-state.txt").write_text(adb("shell","dumpsys","media.camera"))
             camera_lines = [line for line in adb("logcat", "-d", "-t", "4000").splitlines()
                             if re.search(r"camera|codec|muxer|goldfish", line, re.I)]
