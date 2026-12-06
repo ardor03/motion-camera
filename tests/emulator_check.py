@@ -91,7 +91,7 @@ def run(root):
                 time.sleep(2)
             raise AssertionError("No complete motion event within the test window")
         except Exception:
-            print(adb("logcat","-d","-t","220","AndroidRuntime:E","CameraService:E","MediaCodec:E","*:S"))
+            print(adb("logcat","-d","MotionCapture:I","AndroidRuntime:E","CameraService:E","MediaCodec:E","*:S")[-8000:])
             raise
         finally:
             process.terminate()
