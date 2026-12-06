@@ -16,7 +16,7 @@ jobs:
       - name: Install recorder and run integration tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg v4l-utils "linux-headers-$(uname -r)" v4l2loopback-dkms
           python -m pip install -r requirements.txt
           python -m unittest discover -s tests -v
       - name: Install emulator image and build APK from source
@@ -40,11 +40,23 @@ jobs:
         shell: bash
         run: |
           sudo chmod a+rw /dev/kvm
-          ffmpeg -v error -stream_loop 4 -i examples/zone-demo.mp4 -t 220 -c copy /tmp/camera.mp4
+          sudo modprobe v4l2loopback devices=1 video_nr=0 exclusive_caps=1 card_label=MotionFixture
+          sudo chmod a+rw /dev/video0
+          ffmpeg -nostdin -loglevel warning -re -stream_loop -1 -i examples/zone-demo.mp4 \
+            -vf scale=640:480 -pix_fmt yuyv422 -f v4l2 /dev/video0 >/tmp/fixture.log 2>&1 &
+          fixture_pid=$!
+          for i in $(seq 1 15); do
+            kill -0 "$fixture_pid"
+            if v4l2-ctl -d /dev/video0 --get-fmt-video | grep -q YUYV; then break; fi
+            sleep 1
+          done
+          v4l2-ctl -d /dev/video0 --get-fmt-video
+          "$ANDROID_HOME/emulator/emulator" -avd motion -webcam-list 2>&1 | tee /tmp/webcams.log
+          grep -q webcam0 /tmp/webcams.log
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          "$ANDROID_HOME/emulator/emulator" -avd motion -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -no-metrics -cores 2 -memory 2048 -partition-size 2048 -camera-back videofile:/tmp/camera.mp4 -camera-front none > /tmp/emulator.log 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd motion -no-window -no-audio -no-boot-anim -no-snapshot -gpu software -no-metrics -cores 2 -memory 2048 -partition-size 2048 -camera-back webcam0 -camera-front none > /tmp/emulator.log 2>&1 &
           emulator_pid=$!
-          trap 'kill "$emulator_pid" || true' EXIT
+          trap 'kill "$emulator_pid" "$fixture_pid" || true' EXIT
           adb start-server
           for i in $(seq 1 150); do
             kill -0 "$emulator_pid"
@@ -68,4 +80,5 @@ jobs:
         if: failure()
         run: |
           tail -80 /tmp/emulator.log || true
+          tail -10 /tmp/fixture.log || true
           tail -100 demo-recordings/receiver.log || true
