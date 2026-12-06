@@ -41,7 +41,7 @@ def main():
             "--lib",android,"--output",d,compiled)
         apk = d/"app.apk"
         run(tools/("aapt2"+suffix),"link","-I",android,"--manifest",root/"AndroidManifest.xml",
-            "--version-code","1","--version-name","1.0","-o",apk)
+            "--version-code","2","--version-name","1.1","-o",apk)
         with zipfile.ZipFile(apk,"a") as out:
             out.write(d/"classes.dex","classes.dex")
         run(tools/("zipalign"+suffix),"-f","4",apk,d/"aligned.apk")
