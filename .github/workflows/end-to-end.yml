@@ -82,3 +82,14 @@ jobs:
           tail -80 /tmp/emulator.log || true
           tail -10 /tmp/fixture.log || true
           tail -100 demo-recordings/receiver.log || true
+      - name: Preserve camera diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-diagnostics
+          if-no-files-found: ignore
+          path: |
+            demo-recordings/camera.log
+            demo-recordings/camera-state.txt
+            /tmp/emulator.log
+            /tmp/fixture.log
