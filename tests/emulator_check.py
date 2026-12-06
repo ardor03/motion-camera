@@ -91,6 +91,10 @@ def run(root):
                 time.sleep(2)
             raise AssertionError("No complete motion event within the test window")
         except Exception:
+            (root/"camera-state.txt").write_text(adb("shell","dumpsys","media.camera"))
+            camera_lines = [line for line in adb("logcat", "-d", "-t", "4000").splitlines()
+                            if re.search(r"camera|codec|muxer|goldfish", line, re.I)]
+            (root/"camera.log").write_text("\n".join(camera_lines))
             print(adb("logcat","-d","MotionCapture:I","AndroidRuntime:E","CameraService:E","MediaCodec:E","*:S")[-8000:])
             raise
         finally:
