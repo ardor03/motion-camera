@@ -199,7 +199,7 @@ public final class CameraService extends Service {
         if (source!=reader || stopping) return;
         try(Image frame=source.acquireLatestImage()) {
             if(frame==null || inputSlots.isEmpty()) return;
-            long pts=frame.getTimestamp()/1000;
+            long pts=SystemClock.elapsedRealtimeNanos()/1000;
             if(pts-previousInputUs<60000) return;
             previousInputUs=pts;
             int slot=inputSlots.remove();
@@ -259,6 +259,15 @@ public final class CameraService extends Service {
 
     private void encode(ByteBuffer bytes, MediaCodec.BufferInfo bi) throws IOException {
         long pts=bi.presentationTimeUs;
+        if (mux!=null && (pts<=lastUs || pts-lastUs>2_000_000 || pts-startUs>9_000_000)) {
+            Log.w(TAG,"Discontinuous encoder clock: previous=" + lastUs + ", current=" + pts + ", start=" + startUs);
+            // Some camera surfaces supply invalid timestamps. Re-acquire through
+            // ImageReader so that each new frame uses the phone's monotonic clock.
+            if (reader==null) configs.removeIf(config -> !config.buffered);
+            final int attempt=generation;
+            cameraHandler.post(()->{if(generation==attempt) tryNext("Invalid encoder timestamps");});
+            return;
+        }
         if ((bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0) {
             if (initialUs<0) initialUs=pts;
             seal(pts);
@@ -322,6 +331,7 @@ public final class CameraService extends Service {
                             preview=frame; confirmed=c.zone; status=reply.status;
                             break;
                         } catch(Wire.HttpError e) {
+                            Log.w(TAG,"Segment " + c.number + " (" + c.start + ".." + c.end + " us): " + e.getMessage());
                             if (e.code==401) {
                                 cameraHandler.post(() -> finish("Pairing key rejected"));
                                 break;
