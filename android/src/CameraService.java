@@ -48,6 +48,7 @@ public final class CameraService extends Service {
     private ImageReader reader;
     private int generation;
     private long previousInputUs;
+    private long nextSyncUs;
 
     static final class Config {
         final String name;
@@ -166,7 +167,7 @@ public final class CameraService extends Service {
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger(MediaFormat.KEY_BIT_RATE, chosen.getWidth()<=640 ? 800_000 : 2_000_000);
         f.setInteger(MediaFormat.KEY_FRAME_RATE, 15);
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, config.buffered ? 0 : 1);
         if (Build.VERSION.SDK_INT>=29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
         codec = MediaCodec.createByCodecName(config.name);
         codec.setCallback(new MediaCodec.Callback() {
@@ -268,7 +269,8 @@ public final class CameraService extends Service {
             cameraHandler.post(()->{if(generation==attempt) tryNext("Invalid encoder timestamps");});
             return;
         }
-        if ((bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0) {
+        boolean keyframe=(bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
+        if (keyframe && (mux==null || pts-startUs>=900_000)) {
             if (initialUs<0) initialUs=pts;
             seal(pts);
             startUs=pts;
@@ -277,6 +279,12 @@ public final class CameraService extends Service {
             mux=new MediaMuxer(writing.getPath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             track=mux.addTrack(format);
             mux.start();
+            nextSyncUs=pts+950_000;
+        } else if (reader==null && mux!=null && pts>=nextSyncUs) {
+            Bundle request=new Bundle();
+            request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);
+            codec.setParameters(request);
+            nextSyncUs=pts+500_000;
         }
         if (mux!=null) {
             MediaCodec.BufferInfo local=new MediaCodec.BufferInfo();
