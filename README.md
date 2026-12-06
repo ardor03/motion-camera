@@ -73,6 +73,8 @@ python android/build.py
 python -m unittest discover -s tests -v
 ~~~
 
-The suite includes an integration test that uses the same Java upload client as the Android app, checks the JPEG preview response and compares every decoded frame of the resulting clip with the source. A JDK enables that test. The [Android-to-Linux workflow](.github/workflows/end-to-end.yml) also installs the app on an Android emulator with a video-backed camera and drives the pairing and rectangle-selection UI. Physical-device and overnight checks are separate.
+The suite includes an integration test that uses the same Java upload client as the Android app, checks the JPEG preview response and compares every decoded frame of the resulting clip with the source. A JDK enables that test.
+
+On 6 December 2026, the installed **Android 1.3** APK paired with an Ubuntu receiver, displayed its returned preview and applied a rectangle drawn on the emulator screen. Motion ran from 36.36 to 39.31 seconds on the camera timeline. Linux saved a 500-frame MP4 spanning 21.18 to 54.86 seconds, with **15.18 seconds before motion and 15.55 seconds after**. All 11 recorder and transport tests passed in the same run. Physical-phone and overnight operation still need verification on the deployment hardware. [Successful run](https://github.com/ardor03/motion-camera/actions/runs/47647230833) · [Emulator screenshot and recorded MP4](https://github.com/ardor03/motion-camera/actions/runs/47647230833/artifacts/15986822493)
 
 [Implementation log](IMPLEMENTATION-LOG.md) · [Original implementation plan (PDF)](docs/implementation-plan.pdf)
