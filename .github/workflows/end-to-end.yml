@@ -41,8 +41,10 @@ jobs:
         run: |
           sudo chmod a+rw /dev/kvm
           sudo modprobe v4l2loopback devices=1 video_nr=0 exclusive_caps=1 card_label=MotionFixture
+          sudo udevadm settle
           sudo chmod a+rw /dev/video0
-          ffmpeg -nostdin -loglevel warning -re -stream_loop -1 -i examples/zone-demo.mp4 \
+          ls -l /dev/video0
+          /usr/bin/ffmpeg -nostdin -loglevel warning -re -stream_loop -1 -i examples/zone-demo.mp4 \
             -vf scale=640:480 -pix_fmt yuyv422 -f v4l2 /dev/video0 >/tmp/fixture.log 2>&1 &
           fixture_pid=$!
           for i in $(seq 1 15); do
