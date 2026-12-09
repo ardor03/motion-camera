@@ -4,7 +4,7 @@ Use an Android phone as a stationary camera and a Linux computer as the recorder
 
 ## Set up on Linux
 
-Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8765. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
+Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8766. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
 
 ~~~sh
 sudo apt update
@@ -18,12 +18,14 @@ hostname -I
 python receiver.py --output recordings
 ~~~
 
-For an existing checkout, run `git pull --ff-only` first. Keep the receiver running. It prints its port and a pairing key, saved in `recordings/.pairing-key` for future launches. From the output of `hostname -I`, choose the address reachable on the phone's Wi-Fi network. If the Linux firewall is active, permit inbound TCP 8765 from the phone's IP. Guest Wi-Fi with client isolation can block this connection.
+For an existing checkout, run `git pull --ff-only` first. Keep the receiver running. It prints its port and a pairing key, saved in `recordings/.pairing-key` for future launches. From the output of `hostname -I`, choose the address reachable on the phone's Wi-Fi network. If the Linux firewall is active, permit inbound TCP 8766 from the phone's IP. Guest Wi-Fi with client isolation can block this connection.
+
+Open `http://<linux-ip>:8766/` in a browser on the trusted LAN to use the receiver control panel. Sign in with the same pairing key. The panel shows the phone connection, latest preview, disk usage and recent clips, and lets you change the minimum motion area, disk reserve and processing backend. Settings are saved in `recordings/settings.json` and apply immediately to the active receiver. **Auto** selects the GPU when an OpenCL GPU is available; **GPU / OpenCL** requires the OpenCL runtime, while **CPU** forces host processing. Completed clips remain in `recordings/clips/`.
 
 ## Install and connect the phone
 
 1. On Android 8 or later, sign in to GitHub with access to this repository and open [MotionCamera.apk](android/MotionCamera.apk). Download the raw file and install it. Android may ask you to allow installs from the browser or Files app. Alternatively, with a USB debugging connection, run `adb install -r android/MotionCamera.apk` from the cloned repository.
-2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8765`, and the pairing key printed on Linux. Tap **Connect camera** and grant camera permission.
+2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8766`, and the pairing key printed on Linux. Tap **Connect camera** and grant camera permission.
 3. Wait for **Preview**. This image has traveled from the phone camera to the Linux receiver and back. It refreshes about once per encoded segment. Mount the phone so the saved view has the orientation you want.
 4. Drag across the preview and tap **Apply & monitor**. To watch the entire image, tap **Full frame** and then **Apply & monitor**. The status shows when the receiver acknowledges the selection. The app starts in preview mode on each new connection.
 5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in `recordings/clips/`. The foreground camera service keeps capturing when the activity is hidden. **Disconnect camera** and the notification's **Stop** action finish the session.
@@ -46,7 +48,7 @@ The included synthetic example watches the right half of the image.
 
 ## Recording and recovery
 
-The phone uses Camera2, hardware-compatible H.264 encoding up to 720p, and independently decodable MP4 segments. Linux keeps approximately 30 seconds of recent history, analyzes the selected region with OpenCV and publishes clips with FFmpeg. The phone retries interrupted uploads with a bounded queue. The receiver splits the session at gaps, closes idle sessions after 20 seconds, and recovers acknowledged active events after a restart. After a zone change the background detector warms up again. The receiver stops accepting video at its configured disk reserve (256 MiB by default). Manage retention of completed clips on the Linux machine.
+The phone uses Camera2, hardware-compatible H.264 encoding up to 720p, and independently decodable MP4 segments. Linux keeps approximately 30 seconds of recent history, analyzes the selected region with OpenCV and publishes clips with FFmpeg. The motion background model can run through the OpenCL GPU path on a configured GPU; CPU mode remains available for machines without OpenCL. The phone retries interrupted uploads with a bounded queue. The receiver splits the session at gaps, closes idle sessions after 20 seconds, and recovers acknowledged active events after a restart. After a zone change the background detector warms up again. The receiver stops accepting video at its configured disk reserve (256 MiB by default). Manage retention of completed clips on the Linux machine.
 
 | Symptom | What to check |
 | --- | --- |
