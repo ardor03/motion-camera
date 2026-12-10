@@ -1,5 +1,6 @@
 """Single-phone LAN receiver. Run beside recorder.py on the Linux computer."""
 import argparse
+from collections import deque
 import hmac
 import json
 import logging
@@ -7,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import shutil
 import sqlite3
 import threading
@@ -18,10 +20,39 @@ from pathlib import Path
 import av
 import cv2
 from events import Event, EventClock
-from recorder import Archive, Detector, Segment
+from recorder import Archive, Detector, Segment, processor_description, resolve_processor
 
 MAX_BYTES = 4 * 1024 * 1024
 FULL = (0., 0., 1., 1.)
+PAIRING_SECONDS = 600
+ATTEMPT_WINDOW = 60
+ATTEMPTS_PER_SOURCE = 5
+ATTEMPTS_TOTAL = 30
+
+
+class Pairing:
+    def __init__(self, clock=time.monotonic):
+        self.code = f"{secrets.randbelow(1_000_000):06d}"
+        self.clock = clock
+        self.expires = clock() + PAIRING_SECONDS
+        self.lock = threading.Lock()
+        self.failures = deque()
+
+    def exchange(self, source, authorization):
+        with self.lock:
+            now = self.clock()
+            if self.code is None or now >= self.expires:
+                return 401
+            while self.failures and now - self.failures[0][0] >= ATTEMPT_WINDOW:
+                self.failures.popleft()
+            if (len(self.failures) >= ATTEMPTS_TOTAL or
+                    sum(address == source for _, address in self.failures) >= ATTEMPTS_PER_SOURCE):
+                return 429
+            if not hmac.compare_digest(authorization.encode(), f"Bearer {self.code}".encode()):
+                self.failures.append((now, source))
+                return 401
+            self.code = None
+            return 200
 
 
 def parse_zone(value):
@@ -37,13 +68,14 @@ def parse_zone(value):
 
 
 class Stream:
-    def __init__(self, root, ffmpeg, zone, min_area, directory=None):
+    def __init__(self, root, ffmpeg, zone, min_area, directory=None, processor="auto"):
         self.path = directory or (root / "phone-buffer" / uuid.uuid4().hex)
         self.path.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(root / "events.sqlite3", check_same_thread=False)
         self.archive = Archive(root, self.path, ffmpeg, zone or FULL, self.db)
         self.zone = zone
-        self.detector = Detector(zone or FULL, min_area)
+        self.processor = processor
+        self.detector = Detector(zone or FULL, min_area, processor)
         self.clock = EventClock()
         self.clip_id = None
         self.journal = self.path / "event.json"
@@ -102,7 +134,7 @@ class Stream:
             self.clock = EventClock()
             self.zone = zone
             self.archive.zone = zone or FULL
-            self.detector = Detector(zone or FULL, self.detector.min_area)
+            self.detector = Detector(zone or FULL, self.detector.min_area, self.processor)
         if self.started is None:
             self.started = seg.start
         self.archive.segments.append(seg)
@@ -133,7 +165,8 @@ class Stream:
 
 
 class Receiver:
-    def __init__(self, root, ffmpeg, min_area=45, reserve_mb=256):
+    def __init__(self, root, ffmpeg, min_area=45, reserve_mb=256, processor="auto"):
+        self.processor = resolve_processor(processor)
         self.root, self.ffmpeg = Path(root).resolve(), ffmpeg
         (self.root / "clips").mkdir(parents=True, exist_ok=True)
         self.min_area, self.reserve = min_area, reserve_mb * 1024**2
@@ -141,11 +174,12 @@ class Receiver:
         self.stream = self.owner = self.result = None
         self.seq = self.end = -1
         self.last_seen = 0.
+        self.stopped = False
         # Resume the last acknowledged active event from complete on-disk segments.
         for directory in (self.root / "phone-buffer").glob("*"):
             if not directory.is_dir() or not re.fullmatch("[0-9a-f]{32}", directory.name):
                 continue
-            recovered = Stream(self.root, ffmpeg, None, min_area, directory)
+            recovered = Stream(self.root, ffmpeg, None, min_area, directory, self.processor)
             if recovered.journal.exists():
                 state = json.loads(recovered.journal.read_text(encoding="utf-8"))
                 recovered.clip_id = state["id"]
@@ -159,10 +193,20 @@ class Receiver:
 
     def close(self):
         with self.lock:
+            connected = self.result is not None
             if self.stream:
-                self.stream.close()
-            self.stream = self.owner = self.result = None
-            self.seq = self.end = -1
+                try:
+                    self.stream.close()
+                finally:
+                    self.stream = self.owner = self.result = None
+                    self.seq = self.end = -1
+            if connected:
+                print("Camera disconnected", flush=True)
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            self.close()
 
     def idle(self):
         with self.lock:
@@ -171,6 +215,8 @@ class Receiver:
 
     def receive(self, owner, seq, begin, end, zone, data):
         with self.lock:
+            if self.stopped:
+                raise RuntimeError("Receiver is stopping")
             self.idle()
             if self.owner and owner != self.owner:
                 raise FileExistsError("Another camera is connected")
@@ -183,11 +229,21 @@ class Receiver:
             if self.stream and (seq != self.seq+1 or self.end != begin):
                 self.close()
             if self.stream is None:
-                self.stream = Stream(self.root, self.ffmpeg, zone, self.min_area)
+                self.stream = Stream(self.root, self.ffmpeg, zone, self.min_area, processor=self.processor)
                 self.owner = owner
             self.last_seen = time.monotonic()
-            self.result = self.stream.accept(data, begin, end, zone)
+            previous_status = self.result[1] if self.result else None
+            try:
+                self.result = self.stream.accept(data, begin, end, zone)
+            except Exception:
+                if self.result is None:
+                    self.close()
+                raise
             self.seq, self.end = seq, end
+            if previous_status is None:
+                print("Camera connected", flush=True)
+            if self.result[1] != previous_status:
+                print(f"Camera status: {self.result[1]}", flush=True)
             return self.result
 
 
@@ -207,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         token = self.headers.get("Authorization", "")
+        if self.path == "/pair":
+            return self.pair(token)
         if not hmac.compare_digest(token.encode(), ("Bearer "+self.server.token).encode()):
             return self.reply(401, b"Incorrect pairing key")
         route = re.fullmatch(r"/camera/([a-f0-9]{32})/(end|[0-9]{1,12})", self.path)
@@ -243,6 +301,21 @@ class Handler(BaseHTTPRequestHandler):
             logging.exception("Camera segment failed")
             self.reply(503, b"Recorder error; check Linux terminal and disk space")
 
+    def pair(self, authorization):
+        sizes = self.headers.get_all("Content-Length", [])
+        if sizes != ["0"] or self.headers.get("Transfer-Encoding") is not None:
+            return self.reply(400, b"Pairing request must have an empty body")
+        pairing = getattr(self.server, "pairing", None)
+        if pairing is None:
+            return self.reply(404)
+        result = pairing.exchange(self.client_address[0], authorization)
+        if result == 200:
+            print("Pairing code used", flush=True)
+            return self.reply(200, self.server.token.encode())
+        if result == 429:
+            return self.reply(429, b"Too many incorrect codes. Wait one minute and try again.")
+        return self.reply(401, b"Pairing code is incorrect, expired, or already used")
+
     def log_message(self, fmt, *args):
         logging.debug(fmt, *args)
 
@@ -259,6 +332,8 @@ def main():
     p.add_argument("--output", type=Path, default=Path("recordings"))
     p.add_argument("--min-area", type=float, default=45)
     p.add_argument("--reserve-mb", type=int, default=256)
+    p.add_argument("--processor", choices=("gpu", "auto", "cpu"), default="auto")
+    p.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
     if not math.isfinite(args.min_area) or args.min_area <= 0 or args.reserve_mb < 0:
         p.error("Invalid area or disk reserve")
@@ -266,24 +341,39 @@ def main():
     if not ffmpeg:
         p.error("Install FFmpeg or set FFMPEG to its path")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    args.output.mkdir(exist_ok=True, parents=True)
-    secret = args.output / ".pairing-key"
-    if not secret.exists():
-        with os.fdopen(os.open(secret, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
-            f.write(secrets.token_hex(8))
+
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     with Server((args.bind, args.port), Handler) as server:
-        server.token = secret.read_text().strip()
-        if not server.token:
-            p.error("Pairing key file is empty")
-        server.receiver = Receiver(args.output, ffmpeg, args.min_area, args.reserve_mb)
-        print(f"Camera receiver port {server.server_port} | Pairing key: {server.token}", flush=True)
-        print("On the phone, enter the Linux machine's LAN IP and this pairing key.", flush=True)
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            server.receiver = Receiver(args.output, ffmpeg, args.min_area, args.reserve_mb, args.processor)
+        except RuntimeError as exc:
+            p.exit(1, f"Recorder error: {exc}\n")
+        try:
+            secret = args.output / ".pairing-key"
+            if not secret.exists():
+                with os.fdopen(os.open(secret, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+                    f.write(secrets.token_hex(32))
+            server.token = secret.read_text().strip()
+            if not server.token:
+                p.error("Pairing key file is empty")
+            server.pairing = Pairing()
+            server.timeout = .25
+            print(f"Processor: {processor_description(server.receiver.processor)}", flush=True)
+            print(f"Camera receiver port {server.server_port}", flush=True)
+            print(f"Pairing code: {server.pairing.code}", flush=True)
+            print("On the phone, enter the Linux machine's LAN IP and this pairing code within 10 minutes.", flush=True)
+            while not stopping and not (args.stop_file and args.stop_file.exists()):
+                server.handle_request()
+                server.service_actions()
         finally:
-            server.receiver.close()
+            server.receiver.stop()
 
 
 if __name__ == "__main__":
