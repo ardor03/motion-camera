@@ -321,7 +321,7 @@ class Receiver:
                 events = []
             finally:
                 db.close()
-        return dict(config=self.config(), backend=backend, connected=connected,
+        return dict(config=self.config(), backend=backend, connected=connected, status=status,
                     last_seen=last_seen, disk_free=disk.free, disk_total=disk.total,
                     events=events, preview=preview)
 

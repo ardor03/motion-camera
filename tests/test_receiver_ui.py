@@ -63,6 +63,10 @@ class ReceiverUiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["config"]["processing"], "auto")
 
+        status, _, body = self.request("GET", "/", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn(b"Receiver mode", body)
+
         status, headers, _ = self.request("POST", "/settings", {
             "csrf": csrf, "processing": "cpu", "gpu_device": "0",
             "min_area": "82.5", "reserve_mb": "512"}, cookie)
