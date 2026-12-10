@@ -1,10 +1,12 @@
 """Drive the installed Android app on an emulator with a video-backed rear camera."""
 import json
 import os
+import queue
 import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -24,7 +26,8 @@ def node(value, timeout=60):
         xml = adb("exec-out", "uiautomator", "dump", "/dev/tty")
         if "<?xml" in xml and "</hierarchy>" in xml:
             tree = ET.fromstring(xml[xml.index("<?xml"):xml.index("</hierarchy>")+12])
-            last = [n.get("text") for n in tree.iter("node") if n.get("text")]
+            last = [n.get("text") for n in tree.iter("node")
+                    if n.get("text") and n.get("class") != "android.widget.EditText"]
             # A cold, software-rendered emulator can show a system-process ANR
             # during boot. Allow that process to recover. App ANRs still fail.
             if "Process system isn't responding" in last and "Wait" in last:
@@ -45,26 +48,74 @@ def tap(value):
     adb("shell","input","tap",(l+r)//2,(t+b)//2)
 
 
+def read_receiver_output(output, logs, codes, paired, preview):
+    with output:
+        for line in output:
+            code = re.fullmatch(r"Pairing code: ([0-9]{6})", line.rstrip())
+            if code:
+                codes.put(code.group(1))
+                line = "Pairing code issued\n"
+            elif line.rstrip() == "Pairing code used":
+                paired.set()
+            elif line.rstrip() == "Camera status: Preview":
+                preview.set()
+            logs.write(line)
+            logs.flush()
+
+
+def wait_for_local_preview(process, pid, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Receiver exited while waiting for local camera preview")
+        logs = adb("logcat", "-d", "--pid", pid, "MotionCapture:I", "*:S")
+        if "Local camera preview displayed" in logs:
+            return
+        time.sleep(.5)
+    raise AssertionError("Android did not display a frame from the local camera preview")
+
+
 def run(root):
     root.mkdir(exist_ok=True)
-    (root/".pairing-key").write_text("integration123")
     with (root/"receiver.log").open("w") as logs:
         process = subprocess.Popen([sys.executable,"-u","receiver.py","--bind","127.0.0.1",
-                                    "--output",str(root)],stdout=logs,stderr=logs)
+                                    "--output",str(root)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace")
+        codes = queue.Queue()
+        paired = threading.Event()
+        preview = threading.Event()
+        reader = threading.Thread(target=read_receiver_output,
+                                  args=(process.stdout, logs, codes, paired, preview))
+        reader.start()
         try:
             adb("install","-r","android/MotionCamera.apk")
+            adb("shell","am","force-stop","io.motioncamera.phone")
             adb("shell","pm","grant","io.motioncamera.phone","android.permission.CAMERA")
             adb("shell","wm","size","720x1440")
             adb("shell","wm","density","240")
             adb("shell","settings","put","secure","show_ime_with_hard_keyboard","0")
             adb("shell","am","start","-n","io.motioncamera.phone/.MonitorActivity")
             tap("Linux receiver")
+            adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * 50))
             adb("shell","input","text","10.0.2.2:8765")
             tap("Pairing key")
-            adb("shell","input","text","integration123")
+            try:
+                code = codes.get(timeout=15)
+            except queue.Empty:
+                raise RuntimeError("Receiver did not issue a six-digit pairing code") from None
+            try:
+                adb("shell", "input", "text", code)
+            except (subprocess.SubprocessError, OSError):
+                raise RuntimeError("Could not enter the pairing code on Android") from None
             tap("Connect camera")
-            node("Preview",90)
-            print("Receiver preview reached the installed Android app", flush=True)
+            node("Preview", 90)
+            if not paired.wait(timeout=10):
+                raise AssertionError("Receiver did not accept the one-time pairing code")
+            if not preview.wait(timeout=10):
+                raise AssertionError("Receiver did not acknowledge a segment in Preview mode")
+            pid = adb("shell", "pidof", "-s", "io.motioncamera.phone").strip()
+            wait_for_local_preview(process, pid)
+            print("One-time pairing succeeded, the receiver acknowledged Preview, and Android displayed the local camera feed", flush=True)
             l,t,r,b = node("Camera preview and detection zone")
             # Stay inside the aspect-fitted camera image and select its right side.
             adb("shell","input","swipe",(l+r)//2,(t+b)//2-(b-t)//4,
@@ -122,8 +173,14 @@ def run(root):
             print(adb("logcat","-d","MotionCapture:I","AndroidRuntime:E","CameraService:E","MediaCodec:E","*:S")[-8000:])
             raise
         finally:
-            process.terminate()
-            process.wait(timeout=10)
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            reader.join()
 
 
 if __name__=="__main__":
