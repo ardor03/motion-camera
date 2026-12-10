@@ -29,7 +29,7 @@ STOP_GRACE_SECONDS = 18
 
 def default_profile():
     return dict(source='android', url='', output=str(Path.home() / 'Videos' / 'Motion Camera'),
-                bind='0.0.0.0', port='8765', zone=FULL, min_area='45', reserve_mb='256', processor='gpu')
+                bind='0.0.0.0', port='8766', zone=FULL, min_area='45', reserve_mb='256', processor='gpu')
 
 
 def settings_path():

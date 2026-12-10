@@ -594,7 +594,7 @@ class Server(ThreadingHTTPServer):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bind", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--port", type=int, default=8766)
     p.add_argument("--output", type=Path, default=Path("recordings"))
     p.add_argument("--min-area", type=float, default=45)
     p.add_argument("--reserve-mb", type=int, default=256)

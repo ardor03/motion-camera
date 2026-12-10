@@ -97,7 +97,7 @@ def run(root):
             adb("shell","am","start","-n","io.motioncamera.phone/.MonitorActivity")
             tap("Linux receiver")
             adb("shell", "input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * 50))
-            adb("shell","input","text","10.0.2.2:8765")
+            adb("shell","input","text","10.0.2.2:8766")
             tap("Pairing key")
             try:
                 code = codes.get(timeout=15)

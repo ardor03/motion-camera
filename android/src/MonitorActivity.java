@@ -115,7 +115,7 @@ public final class MonitorActivity extends Activity {
         addWeighted(fields, codeColumn, 2, 10);
         receiverColumn.addView(label("Linux receiver", 13, MUTED, true));
         codeColumn.addView(label("Pairing code", 13, MUTED, true));
-        address = field("Linux receiver", "192.168.1.50:8765",
+        address = field("Linux receiver", "192.168.1.50:8766",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setText(settings.getString("address", ""));
         key = field("Pairing key", "6-digit code", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -311,7 +311,7 @@ public final class MonitorActivity extends Activity {
                 (uri.getPath() != null && !uri.getPath().isEmpty() && !uri.getPath().equals("/"))) {
             throw new IllegalArgumentException("Invalid receiver address");
         }
-        int port = uri.getPort() == -1 ? 8765 : uri.getPort();
+        int port = uri.getPort() == -1 ? 8766 : uri.getPort();
         if (port < 1 || port > 65535) throw new IllegalArgumentException("Invalid receiver port");
         return new URI("http", null, uri.getHost().toLowerCase(Locale.US), port, null, null, null).toString();
     }
@@ -330,7 +330,7 @@ public final class MonitorActivity extends Activity {
         try {
             receiver = endpoint(raw);
         } catch (Exception ignored) {
-            address.setError("Use the Linux LAN address and port, for example 192.168.1.50:8765");
+            address.setError("Use the Linux LAN address and port, for example 192.168.1.50:8766");
             return;
         }
         String credential = key.getText().toString().trim();
