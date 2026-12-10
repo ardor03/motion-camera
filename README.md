@@ -4,6 +4,7 @@ Use an Android phone as a stationary camera and a Linux computer as the recorder
 
 ## Set up on Linux
 
+Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8766. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
 Use Ubuntu 24.04 with a desktop session for the configuration window. Put both devices on the same trusted LAN or private VPN. The native app uses HTTP on TCP port 8765. Its credentials and video travel in cleartext.
 
 ~~~sh
