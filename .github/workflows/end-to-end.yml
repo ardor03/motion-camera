@@ -16,9 +16,9 @@ jobs:
       - name: Install recorder and run integration tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg v4l-utils "linux-headers-$(uname -r)" v4l2loopback-dkms
+          sudo apt-get install -y ffmpeg v4l-utils "linux-headers-$(uname -r)" v4l2loopback-dkms xvfb xauth
           python -m pip install -r requirements.txt
-          python -m unittest discover -s tests -v
+          xvfb-run -a python -m unittest discover -s tests -v
       - name: Install emulator image and build APK from source
         run: |
           # Hosted runners include native toolchains. This app is Java-only.
