@@ -2,6 +2,7 @@ package io.motioncamera.phone;
 
 import java.io.*;
 import java.net.*;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 /** The Android uploader and the cross-platform integration test use the same protocol client. */
@@ -26,14 +27,37 @@ public final class Wire {
     }
 
     private HttpURLConnection connection(String suffix) throws IOException {
-        HttpURLConnection c = (HttpURLConnection)new URL(address + "/camera/" + session + "/" + suffix).openConnection();
+        return post(address + "/camera/" + session + "/" + suffix, token);
+    }
+
+    private static HttpURLConnection post(String url, String bearer) throws IOException {
+        HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
         c.setInstanceFollowRedirects(false);
         c.setConnectTimeout(3500);
         c.setReadTimeout(10000);
         c.setRequestMethod("POST");
-        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setRequestProperty("Authorization", "Bearer " + bearer);
         c.setDoOutput(true);
         return c;
+    }
+
+    public static boolean isPairingCode(String value) {
+        return value.matches("[0-9]{6}");
+    }
+
+    public static String pair(String address, String code) throws IOException {
+        if (!isPairingCode(code)) throw new IllegalArgumentException("A pairing code has six digits");
+        HttpURLConnection c = post(address + "/pair", code);
+        try {
+            c.setFixedLengthStreamingMode(0);
+            c.getOutputStream().close();
+            int status = c.getResponseCode();
+            if (status != 200) throw new HttpError(status, "Could not pair");
+            String token = new String(read(c.getInputStream(), 1024), StandardCharsets.UTF_8).trim();
+            if (token.isEmpty() || isPairingCode(token) || !token.matches("[!-~]+"))
+                throw new IOException("Invalid pairing response");
+            return token;
+        } finally { c.disconnect(); }
     }
 
     private static byte[] read(InputStream input, int limit) throws IOException {

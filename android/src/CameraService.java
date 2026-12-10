@@ -7,7 +7,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
 import android.hardware.camera2.*;
+import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.*;
 import android.os.*;
@@ -25,9 +27,21 @@ public final class CameraService extends Service {
     static volatile String status = "Disconnected", zone = "preview", confirmed = "";
     static volatile Bitmap preview;
     static volatile boolean running;
+    static volatile CameraControls capabilities;
+    static volatile boolean controlsRejected;
+    private static volatile PreviewTarget desiredPreview, localPreview;
+    private static CameraService activeService;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     private CameraDevice device;
+    private CameraCaptureSession captureSession;
+    private PreviewTarget configuredPreview;
+    private boolean configuring, previewFailed;
+    private Size frameSize;
+    private int sessionVersion;
+    private Size[] previewSizes;
+    private CameraControls.Values controls;
+    private Range<Integer> frameRate;
     private MediaCodec codec;
     private MediaFormat format;
     private Surface surface;
@@ -70,6 +84,40 @@ public final class CameraService extends Service {
 
     @Override public IBinder onBind(Intent i) { return null; }
 
+    static void showPreview(PreviewTarget target) {
+        if (desiredPreview == target) return;
+        desiredPreview = target;
+        if (activeService != null) activeService.cameraHandler.post(activeService::updateCapture);
+    }
+
+    static void hidePreview(PreviewTarget target) {
+        if (target != null && desiredPreview == target) showPreview(null);
+    }
+
+    static boolean showsLocalPreview(PreviewTarget target) {
+        return target != null && localPreview == target && target.hasFrame;
+    }
+
+    static void previewFrame(PreviewTarget target) {
+        if (target != null && localPreview == target && !target.hasFrame && target.texture.getTimestamp() != 0) {
+            target.hasFrame = true;
+            Log.i(TAG, "Local camera preview displayed");
+        }
+    }
+
+    static Size localFrameSize(PreviewTarget target) {
+        CameraService service = activeService;
+        return service != null && showsLocalPreview(target) ? service.frameSize : null;
+    }
+
+    static void changeControls(CameraControls.Values values) {
+        CameraService service = activeService;
+        if (service != null) service.cameraHandler.post(() -> {
+            service.controls = values;
+            service.updateCapture();
+        });
+    }
+
     @Override public int onStartCommand(Intent i, int flags, int id) {
         if (i == null || "stop".equals(i.getAction())) {
             if (running) cameraHandler.post(() -> finish(null)); else stopSelf();
@@ -88,15 +136,48 @@ public final class CameraService extends Service {
             .addAction(new Notification.Action.Builder(null, "Stop", stop).build()).build());
         wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MotionCamera:Capture");
         wake.acquire();
-        running=true; zone="preview"; confirmed=""; preview=null; status="Opening camera";
+        running=true; zone="preview"; confirmed=""; preview=null;
+        boolean pairing = Wire.isPairingCode(key);
+        status = pairing ? "Pairing with receiver" : "Opening camera";
+        capabilities = null;
+        controlsRejected = false;
+        controls = CameraControls.Values.load(getSharedPreferences("connection", MODE_PRIVATE));
         cameraThread = new HandlerThread("camera-encoder");
         cameraThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
+        activeService = this;
         File[] old = getCacheDir().listFiles((dir, name) -> name.startsWith("capture-") && name.endsWith(".mp4"));
         if (old != null) for (File file : old) file.delete();
-        new Thread(() -> upload(new Wire(addr, key)), "camera-uploader").start();
-        cameraHandler.post(() -> { try { openCamera(); } catch (Exception e) { finish(e.toString()); } });
+        new Thread(() -> connectAndUpload(addr, key, pairing), "camera-uploader").start();
         return START_NOT_STICKY;
+    }
+
+    private void connectAndUpload(String address, String credential, boolean pairing) {
+        String token = credential;
+        if (pairing) {
+            try {
+                token = Wire.pair(address, credential);
+                rememberPairing(address, token);
+            } catch (IOException e) {
+                int code = e instanceof Wire.HttpError ? ((Wire.HttpError) e).code : 0;
+                String message = code == 401 ? "Pairing code is invalid or expired" :
+                    code == 429 ? "Too many pairing attempts. Wait and try again." :
+                    code == 404 ? "This receiver requires its saved pairing key" : "Could not pair. Check the receiver address.";
+                cameraHandler.post(() -> { finish(message); stopServiceOnMainThread(); });
+                return;
+            }
+        }
+        cameraHandler.post(() -> {
+            if (stopping) return;
+            status = "Opening camera";
+            try { openCamera(); } catch (Exception e) { finish(e.toString()); }
+        });
+        upload(new Wire(address, token), address, token, pairing);
+    }
+
+    private void rememberPairing(String address, String token) {
+        getSharedPreferences("connection", MODE_PRIVATE).edit()
+            .putString("pairedEndpoint", address).putString("pairedToken", token).apply();
     }
 
     private void openCamera() throws Exception {
@@ -113,6 +194,17 @@ public final class CameraService extends Service {
         cameraId = camera;
         cameraInfo = manager.getCameraCharacteristics(camera);
         StreamConfigurationMap map = cameraInfo.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        previewSizes = map.getOutputSizes(SurfaceTexture.class);
+        if (Build.VERSION.SDK_INT < 33 && Integer.valueOf(CameraCharacteristics.LENS_FACING_FRONT)
+                .equals(cameraInfo.get(CameraCharacteristics.LENS_FACING))) previewSizes = null;
+        capabilities = new CameraControls(cameraInfo);
+        Range<Integer>[] ranges = cameraInfo.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges != null) for (Range<Integer> range : ranges) {
+            if (range.contains(15) && (frameRate == null || range.getUpper() < frameRate.getUpper() ||
+                    (range.getUpper().equals(frameRate.getUpper()) && range.getLower() > frameRate.getLower()))) {
+                frameRate = range;
+            }
+        }
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
         for (boolean buffered : new boolean[]{false,true}) {
             Size[] sizes = buffered ? map.getOutputSizes(ImageFormat.YUV_420_888) : map.getOutputSizes(MediaCodec.class);
@@ -149,10 +241,19 @@ public final class CameraService extends Service {
         int attempt=generation;
         try {
             Log.i(TAG,"Trying " + config.name + " at " + config.size + ", buffered=" + config.buffered);
+            frameSize = config.size;
+            previewFailed = previewSizes == null || !Arrays.asList(previewSizes).contains(frameSize);
             startEncoder(config);
             connectCamera(attempt);
             cameraHandler.postDelayed(()->{
-                if (!stopping && generation==attempt && mux==null) tryNext("Camera produced no keyframe");
+                if (!stopping && generation==attempt && mux==null) {
+                    if (configuredPreview != null && !previewFailed) {
+                        fallBackToJpeg("Camera produced no keyframe with local preview");
+                        cameraHandler.postDelayed(() -> {
+                            if (!stopping && generation==attempt && mux==null) tryNext("Camera produced no keyframe");
+                        }, 7000);
+                    } else tryNext("Camera produced no keyframe");
+                }
             },15000);
         } catch(Exception e) {
             Log.w(TAG,"Encoder setup failed",e);
@@ -232,30 +333,118 @@ public final class CameraService extends Service {
             public void onOpened(CameraDevice d) {
                 if (stopping || generation!=attempt) { d.close(); return; }
                 device=d;
-                try {
-                    d.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
-                        public void onConfigured(CameraCaptureSession session) {
-                            if (stopping || generation!=attempt) { session.close(); return; }
-                            try {
-                                CaptureRequest.Builder req=d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                                req.addTarget(surface);
-                                Range<Integer>[] ranges=cameraInfo.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-                                Range<Integer> best=null;
-                                if (ranges!=null) for (Range<Integer> range:ranges)
-                                    if (range.contains(15) && (best==null || range.getUpper()<best.getUpper() ||
-                                        (range.getUpper().equals(best.getUpper()) && range.getLower()>best.getLower()))) best=range;
-                                if (best!=null) req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,best);
-                                session.setRepeatingRequest(req.build(), null, cameraHandler);
-                                status="Connecting to receiver";
-                            } catch(Exception e) { finish(e.toString()); }
-                        }
-                        public void onConfigureFailed(CameraCaptureSession s) { if(generation==attempt) tryNext("Camera configuration failed"); }
-                    }, cameraHandler);
-                } catch(Exception e) { finish(e.toString()); }
+                configureCapture(previewFailed ? null : desiredPreview);
             }
             public void onDisconnected(CameraDevice d) { d.close(); if(generation==attempt) finish("Camera disconnected"); }
             public void onError(CameraDevice d, int error) { d.close(); if(generation==attempt) finish("Camera error " + error); }
         }, cameraHandler);
+    }
+
+    private void configureCapture(PreviewTarget target) {
+        closeCaptureSession();
+        configuring = true;
+        int version = sessionVersion;
+        try {
+            if (target != null && target.acquire(frameSize)) configuredPreview = target;
+            List<OutputConfiguration> outputs = new ArrayList<>();
+            outputs.add(output(surface));
+            if (configuredPreview != null) outputs.add(output(configuredPreview.surface));
+            device.createCaptureSessionByOutputConfigurations(outputs, new CameraCaptureSession.StateCallback() {
+                @Override public void onConfigured(CameraCaptureSession session) {
+                    if (stopping || sessionVersion != version) {
+                        session.close();
+                        return;
+                    }
+                    captureSession = session;
+                    configuring = false;
+                    updateCapture();
+                    if (status.equals("Opening camera")) status = "Connecting to receiver";
+                }
+
+                @Override public void onConfigureFailed(CameraCaptureSession session) {
+                    session.close();
+                    if (stopping || sessionVersion != version) return;
+                    if (configuredPreview != null) fallBackToJpeg("Camera rejected simultaneous preview");
+                    else tryNext("Camera configuration failed");
+                }
+            }, cameraHandler);
+        } catch (Exception e) {
+            if (target != null) fallBackToJpeg(e.toString());
+            else cameraHandler.post(() -> { if (sessionVersion == version) tryNext(e.toString()); });
+        }
+    }
+
+    private OutputConfiguration output(Surface target) {
+        OutputConfiguration config = new OutputConfiguration(target);
+        if (Build.VERSION.SDK_INT >= 33) config.setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE);
+        return config;
+    }
+
+    private void updateCapture() {
+        if (stopping || configuring || captureSession == null) return;
+        PreviewTarget wanted = previewFailed ? null : desiredPreview;
+        if (wanted != null && wanted != configuredPreview) {
+            configureCapture(wanted);
+            return;
+        }
+        try {
+            repeatCapture(wanted, !controlsRejected);
+        } catch (Exception requestError) {
+            if (!controlsRejected) {
+                try {
+                    repeatCapture(wanted, false);
+                    controlsRejected = true;
+                    Log.w(TAG, "Camera rejected the capture settings", requestError);
+                    return;
+                } catch (Exception ignored) { }
+            }
+            if (wanted != null) fallBackToJpeg(requestError.toString());
+            else tryNext(requestError.toString());
+        }
+    }
+
+    private void repeatCapture(PreviewTarget target, boolean applyControls) throws CameraAccessException {
+        CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        request.addTarget(surface);
+        if (target != null) request.addTarget(target.surface);
+        if (frameRate != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, frameRate);
+        if (CameraControls.contains(cameraInfo.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+            request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        }
+        if (Build.VERSION.SDK_INT >= 31 && CameraControls.contains(
+                cameraInfo.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES),
+                CameraMetadata.SCALER_ROTATE_AND_CROP_NONE)) {
+            request.set(CaptureRequest.SCALER_ROTATE_AND_CROP, CameraMetadata.SCALER_ROTATE_AND_CROP_NONE);
+        }
+        if (applyControls) capabilities.apply(request, controls);
+        boolean newPreview = target != null && target != localPreview;
+        if (newPreview) target.hasFrame = false;
+        captureSession.setRepeatingRequest(request.build(), null, cameraHandler);
+        localPreview = target;
+        if (newPreview) {
+            int version = sessionVersion;
+            cameraHandler.postDelayed(() -> {
+                if (!stopping && version == sessionVersion && desiredPreview == target &&
+                        localPreview == target && !target.hasFrame) {
+                    fallBackToJpeg("Local preview did not receive a camera frame");
+                }
+            }, 5000);
+        }
+    }
+
+    private void fallBackToJpeg(String reason) {
+        Log.w(TAG, "Using receiver preview: " + reason);
+        previewFailed = true;
+        configureCapture(null);
+    }
+
+    private void closeCaptureSession() {
+        sessionVersion++;
+        configuring = false;
+        localPreview = null;
+        if (captureSession != null) { captureSession.close(); captureSession = null; }
+        if (configuredPreview != null) { configuredPreview.leaveSession(); configuredPreview = null; }
     }
 
     private void encode(ByteBuffer bytes, MediaCodec.BufferInfo bi) throws IOException {
@@ -313,6 +502,7 @@ public final class CameraService extends Service {
     }
 
     private void releaseCapture() {
+        closeCaptureSession();
         if (device!=null) { device.close(); device=null; }
         try { seal(lastUs+66_667); } catch(RuntimeException ignored) {}
         if (codec!=null) {
@@ -325,7 +515,7 @@ public final class CameraService extends Service {
         if(initialUs>=0) { seq++; initialUs=-1; }
     }
 
-    private void upload(Wire wire) {
+    private void upload(Wire wire, String address, String token, boolean savedPairing) {
         try {
             while (!captureDone || !uploads.isEmpty()) {
                 Chunk c=uploads.poll(250, TimeUnit.MILLISECONDS);
@@ -334,14 +524,25 @@ public final class CameraService extends Service {
                     for (int attempt=0; attempt<2; attempt++) {
                         try {
                             Wire.Reply reply=wire.send(c.number,c.start,c.end,c.zone,c.file);
-                            Bitmap frame=BitmapFactory.decodeByteArray(reply.preview,0,reply.preview.length);
-                            if (frame==null) throw new IOException("Invalid receiver preview");
-                            preview=frame; confirmed=c.zone; status=reply.status;
+                            if (!savedPairing) {
+                                rememberPairing(address, token);
+                                savedPairing = true;
+                            }
+                            if (showsLocalPreview(localPreview)) {
+                                preview = null;
+                            } else {
+                                Bitmap frame=BitmapFactory.decodeByteArray(reply.preview,0,reply.preview.length);
+                                if (frame==null) throw new IOException("Invalid receiver preview");
+                                preview = frame;
+                            }
+                            confirmed = c.zone;
+                            if (!stopping) status = reply.status == null ? "Receiver connected" : reply.status;
                             break;
                         } catch(Wire.HttpError e) {
                             Log.w(TAG,"Segment " + c.number + " (" + c.start + ".." + c.end + " us): " + e.getMessage());
                             if (e.code==401) {
-                                cameraHandler.post(() -> finish("Pairing key rejected"));
+                                clearRejectedPairing(address, token);
+                                cameraHandler.post(() -> finish("Pairing expired. Enter a new code."));
                                 break;
                             }
                             status=e.getMessage(); break;
@@ -354,16 +555,30 @@ public final class CameraService extends Service {
             }
             try { wire.end(); } catch(IOException ignored) {}
         } catch(InterruptedException e) { Thread.currentThread().interrupt(); }
-        finally { new Handler(getMainLooper()).post(this::stopSelf); }
+        finally { stopServiceOnMainThread(); }
+    }
+
+    private void clearRejectedPairing(String address, String token) {
+        SharedPreferences preferences = getSharedPreferences("connection", MODE_PRIVATE);
+        if (address.equals(preferences.getString("pairedEndpoint", null)) &&
+                token.equals(preferences.getString("pairedToken", null))) {
+            preferences.edit().remove("pairedEndpoint").remove("pairedToken").apply();
+        }
+    }
+
+    private void stopServiceOnMainThread() {
+        new Handler(getMainLooper()).post(this::stopSelf);
     }
 
     @Override public void onDestroy() {
+        activeService = null;
         if (cameraHandler!=null) {
             cameraHandler.post(() -> finish(null));
             cameraThread.quitSafely();
         }
         if (wake!=null && wake.isHeld()) wake.release();
-        running=false; preview=null; confirmed=""; status=failure==null ? "Disconnected" : failure;
+        running=false; preview=null; confirmed=""; capabilities = null;
+        status=failure==null ? "Disconnected" : failure;
         super.onDestroy();
     }
 }
