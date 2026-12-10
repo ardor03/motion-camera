@@ -76,7 +76,8 @@ class CameraInputs(unittest.TestCase):
     def test_mjpeg_motion_is_saved_as_partial_h264_when_stopped(self):
         stop = Event()
         frames = []
-        for x in [None, 75, 80, 85, 90]:
+        box_positions = (75, 80, 85, 90)
+        for x in (None, *box_positions):
             image = np.full((96, 160, 3), 45, dtype=np.uint8)
             if x is not None:
                 image[34:65, x:x+30] = 235
@@ -111,16 +112,43 @@ class CameraInputs(unittest.TestCase):
             record(url, output, (.4, 0, 1, 1), 45, os.environ.get("FFMPEG", "ffmpeg"), "cpu",
                    stop_requested=stop.is_set)
             with closing(sqlite3.connect(output / "events.sqlite3")) as db:
-                rows = db.execute("SELECT first_motion, actual_end, complete, clip FROM events").fetchall()
+                rows = db.execute(
+                    "SELECT first_motion, last_motion, requested_start, requested_end, "
+                    "actual_start, actual_end, complete, clip FROM events"
+                ).fetchall()
             self.assertEqual(len(rows), 1)
-            first, end, complete, clip = rows[0]
-            self.assertGreater(first, 2)
-            self.assertGreater(end, first)
+            first, last, requested_start, requested_end, start, end, complete, clip = rows[0]
+            # The first sample at exactly two seconds is eligible after warmup.
+            self.assertGreaterEqual(first, 2)
+            self.assertGreater(last, first)
+            self.assertAlmostEqual(first - requested_start, 15)
+            self.assertAlmostEqual(requested_end - last, 15)
+            self.assertLessEqual(start, first)
+            self.assertGreater(end, last)
             self.assertEqual(complete, 0)
             self.assertEqual(list((output / "buffer").iterdir()), [])
             with av.open(str(output / clip)) as media:
                 self.assertEqual(media.streams.video[0].codec_context.name, "h264")
                 self.assertFalse(media.streams.audio)
+                positions = set()
+                box_at_onset = False
+                for frame in media.decode(video=0):
+                    timestamp = start + frame.time
+                    if not first - .04 <= timestamp <= last + .04:
+                        continue
+                    gray = frame.to_ndarray(format="gray")
+                    columns = np.flatnonzero(np.count_nonzero(gray[34:65] > 150, axis=0) > 15)
+                    if not 27 <= len(columns) <= 33:
+                        continue
+                    left = int(columns[0])
+                    position = min(box_positions, key=lambda x: abs(x - left))
+                    if abs(position - left) > 1:
+                        continue
+                    positions.add(position)
+                    if abs(timestamp - first) <= .04:
+                        box_at_onset = True
+                self.assertTrue(box_at_onset, "The decoded clip must show the box at motion onset")
+                self.assertGreaterEqual(len(positions), 2, "The decoded clip must show the box moving")
 
     def test_failed_http_camera_keeps_credentials_out_of_error(self):
         requested = Event()
