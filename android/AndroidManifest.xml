@@ -8,7 +8,8 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
     <application android:label="Motion Camera" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="true">
-        <activity android:name=".MonitorActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+        <activity android:name=".MonitorActivity" android:exported="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
