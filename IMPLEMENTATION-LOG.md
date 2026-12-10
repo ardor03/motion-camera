@@ -57,3 +57,27 @@ The virtual webcam exposed a segment timing issue on the Android software encode
 ### 8. Verified a complete Android-to-Linux recording
 
 Fed a repeating, centered motion stimulus into the Android emulator's virtual webcam and sampled the incoming Linux buffer. The installed 1.3 APK paired with the receiver and displayed the returned preview. The test dragged a rectangle on the phone, applied it and verified the receiver's stored coordinates. Linux detected motion from 36.36 to 39.31 seconds and saved a full-frame MP4 from 21.18 to 54.86 seconds. The test decoded all 500 frames and checked at least 15 seconds of coverage on either side. The separate outside-zone replay and the other ten integration and recorder tests also passed. GitHub Actions archived the emulator screenshot and MP4. Physical-device and overnight tests remain open. [Run and logs](https://github.com/ardor03/motion-camera/actions/runs/47647230833) · [Evidence archive](https://github.com/ardor03/motion-camera/actions/runs/47647230833/artifacts/15986822493)
+
+### 9. Version 2 implementation plan, 9 December 2026
+
+Astra reviewed the capture, upload and recording paths. Smaller implementation workers took ownership of Android, Linux setup and pairing, and the processing engine.
+
+| Problem | Design decision | Acceptance check |
+| --- | --- | --- |
+| Delayed display | Send Camera2 frames directly to a local preview alongside the encoder. Overlay the selection in encoded-frame coordinates. Keep the server JPEG as a fallback. | Verify live surface frames and a complete recording with the selected zone. |
+| Camera settings | Apply contrast, manual focus, low-light and monochrome options through the camera capture request. Inspect capabilities per camera. | Keep unsupported controls disabled and check compatible capture paths. |
+| Difficult pairing | Exchange a six-digit code for a reusable credential. Limit attempts and expire the code after ten minutes or one successful exchange. | Check wrong, expired, reused and valid codes plus legacy clients. |
+| Backend configuration | Provide a desktop launcher with named profiles, storage selection, connection settings and start/stop controls. Run one camera per instance. | Save and reload profiles, validate inputs and verify the selected worker starts and stops. |
+| Existing IP-camera apps | Let Linux pull an H.264 RTSP or multipart MJPEG stream from the phone. Share detection, timing and clip export with the native path. | Exercise stream ingestion and verify the stored clip. |
+| GPU processing | Run motion analysis on an OpenCL GPU, expose the selected device, and fail visibly if strict GPU mode cannot initialize. | Run the motion fixture on a physical GPU, check outside-zone rejection and verify both 15-second margins. |
+
+### 10. Implementation and verification, 10 December 2026
+
+1. Built the Linux configuration window with private per-user profiles, a folder picker, source-specific settings, a zone diagram for IP cameras, processor selection and start/stop controls. Started the real receiver from the desktop UI, exchanged a six-digit PIN, regenerated it through a controlled restart and stopped the receiver cleanly.
+2. Added a ten-minute, single-use pairing exchange with per-client and global attempt limits. Verified leading zeroes, expiry, reuse, concurrent exchanges and compatibility with existing phone credentials.
+3. Added a local Android camera surface and a matching selection overlay alongside H.264 recording. Implemented capability-based focus, contrast, low-light and monochrome requests. Rebuilt version 2.0 from the final sources, checked v2/v3 signatures and verified that the published APK matched the local build.
+4. Ran 27 local tests on Windows, including the desktop smoke check and the GPU fixture. OpenCL used an NVIDIA GeForce RTX 3050 Laptop GPU. Tested a missing runtime separately to verify strict GPU failure and Auto fallback.
+5. Published the demo over RTSP/TCP on loopback with MediaMTX and pulled it through the GPU recorder. The exported clip decoded to 480 frames spanning 4.33 to 36.33 seconds for movement at 19.33 to 21.33 seconds.
+6. Started the desktop worker against an HTTP multipart MJPEG test camera. GPU detection produced a 480-frame H.264 clip spanning 5.00 to 37.00 seconds for movement at 20.00 to 21.87 seconds. The short-stream test also verified partial export on stop.
+7. Corrected a Linux test that rejected a valid movement at exactly the two-second warm-up boundary. The regression now inspects decoded video for the object's location at onset and verifies movement across frames. Added a virtual display to exercise the desktop UI in Ubuntu CI.
+8. Verified all 27 tests locally. Ubuntu CI passed 26 tests, including the desktop check, and skipped the hardware GPU test. The separate installed-APK check verified PIN exchange, direct local preview, receiver acknowledgment and a selected zone. The 253 decoded frames covered 39.71 to 73.58 seconds, including 15.21 seconds before the first movement and 15.83 seconds after the last. The Android emulator used a synthetic webcam. Camera-specific controls and overnight use still need a physical phone. [Test run](https://github.com/ardor03/motion-camera/actions/runs/48472993603) · [Evidence archive](https://github.com/ardor03/motion-camera/actions/runs/48472993603/artifacts/16365834176)
