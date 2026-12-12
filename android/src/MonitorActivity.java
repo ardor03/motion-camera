@@ -423,12 +423,15 @@ public final class MonitorActivity extends Activity {
     @Override public void onResume() {
         super.onResume();
         resumed = true;
+        CameraService.previewVisible = true;
         if (target != null) CameraService.showPreview(target);
         ui.post(tick);
     }
 
     @Override public void onPause() {
         resumed = false;
+        CameraService.previewVisible = false;
+        CameraService.preview = null;
         CameraService.hidePreview(target);
         ui.removeCallbacks(tick);
         super.onPause();

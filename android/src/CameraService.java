@@ -26,11 +26,15 @@ import java.util.concurrent.TimeUnit;
 public final class CameraService extends Service {
     static volatile String status = "Disconnected", zone = "preview", confirmed = "";
     static volatile Bitmap preview;
-    static volatile boolean running;
+    static volatile boolean running, previewVisible;
     static volatile CameraControls capabilities;
     static volatile boolean controlsRejected;
     private static volatile PreviewTarget desiredPreview, localPreview;
-    private static CameraService activeService;
+    private static volatile CameraService activeService;
+    private static final String TAG = "MotionCapture";
+    private static final long MAX_SEGMENT_BYTES = 3 * 1024 * 1024;
+    private static final long ENCODER_TIMEOUT_MS = 15_000;
+    private static final long WATCHDOG_INTERVAL_MS = 3_000;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     private CameraDevice device;
@@ -47,16 +51,26 @@ public final class CameraService extends Service {
     private Surface surface;
     private MediaMuxer mux;
     private File writing;
+    private boolean muxStarted;
+    private long segmentBytes;
     private String segmentZone;
     private int track;
     private long initialUs = -1, startUs, lastUs, seq;
     private final ArrayBlockingQueue<Chunk> uploads = new ArrayBlockingQueue<>(3);
     private volatile boolean captureDone, stopping;
-    private String failure;
+    private volatile String failure;
     private PowerManager.WakeLock wake;
-    private static final String TAG = "MotionCapture";
     private final ArrayDeque<Config> configs = new ArrayDeque<>();
+    private final List<Config> supportedConfigs = new ArrayList<>();
+    private final Set<Config> encoderOnly = new HashSet<>();
+    private Config currentConfig, workingConfig;
+    private boolean bufferedOnly;
+    private int reconnectAttempts;
+    private long openedMs, lastSampleMs;
+    private final Runnable encoderWatchdog = this::checkEncoder;
     private final ArrayDeque<Integer> inputSlots = new ArrayDeque<>();
+    private final MediaCodec.BufferInfo muxSample = new MediaCodec.BufferInfo();
+    private final Bundle syncRequest = new Bundle();
     private String cameraId;
     private CameraCharacteristics cameraInfo;
     private ImageReader reader;
@@ -146,13 +160,14 @@ public final class CameraService extends Service {
         cameraThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
         activeService = this;
-        File[] old = getCacheDir().listFiles((dir, name) -> name.startsWith("capture-") && name.endsWith(".mp4"));
-        if (old != null) for (File file : old) file.delete();
+        syncRequest.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
         new Thread(() -> connectAndUpload(addr, key, pairing), "camera-uploader").start();
         return START_NOT_STICKY;
     }
 
     private void connectAndUpload(String address, String credential, boolean pairing) {
+        File[] old = getCacheDir().listFiles((dir, name) -> name.startsWith("capture-") && name.endsWith(".mp4"));
+        if (old != null) for (File file : old) discard(file);
         String token = credential;
         if (pairing) {
             try {
@@ -206,6 +221,9 @@ public final class CameraService extends Service {
             }
         }
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        if (Build.VERSION.SDK_INT >= 29) {
+            Arrays.sort(codecs, Comparator.comparing(codecInfo -> !codecInfo.isHardwareAccelerated()));
+        }
         for (boolean buffered : new boolean[]{false,true}) {
             Size[] sizes = buffered ? map.getOutputSizes(ImageFormat.YUV_420_888) : map.getOutputSizes(MediaCodec.class);
             if (sizes == null) continue;
@@ -225,10 +243,11 @@ public final class CameraService extends Service {
                         if (w>limit || h>(limit==640?480:720) || !caps.getVideoCapabilities().areSizeAndRateSupported(w,h,15)) continue;
                         if(best==null || w*h>best.getWidth()*best.getHeight()) best=size;
                     }
-                    if(best!=null) configs.add(new Config(enc.getName(),best,buffered));
+                    if(best!=null) supportedConfigs.add(new Config(enc.getName(),best,buffered));
                 }
             }
         }
+        configs.addAll(supportedConfigs);
         tryNext("No compatible H.264 configuration");
     }
 
@@ -237,28 +256,77 @@ public final class CameraService extends Service {
         generation++;
         releaseCapture();
         if (configs.isEmpty()) { finish(reason); return; }
-        Config config=configs.remove();
+        Config config = configs.remove();
+        currentConfig = config;
         int attempt=generation;
         try {
             Log.i(TAG,"Trying " + config.name + " at " + config.size + ", buffered=" + config.buffered);
             frameSize = config.size;
-            previewFailed = previewSizes == null || !Arrays.asList(previewSizes).contains(frameSize);
+            previewFailed = encoderOnly.contains(config) || previewSizes == null || !Arrays.asList(previewSizes).contains(frameSize);
+            lastSampleMs = openedMs = SystemClock.elapsedRealtime();
             startEncoder(config);
             connectCamera(attempt);
-            cameraHandler.postDelayed(()->{
-                if (!stopping && generation==attempt && mux==null) {
-                    if (configuredPreview != null && !previewFailed) {
-                        fallBackToJpeg("Camera produced no keyframe with local preview");
-                        cameraHandler.postDelayed(() -> {
-                            if (!stopping && generation==attempt && mux==null) tryNext("Camera produced no keyframe");
-                        }, 7000);
-                    } else tryNext("Camera produced no keyframe");
-                }
-            },15000);
-        } catch(Exception e) {
-            Log.w(TAG,"Encoder setup failed",e);
-            cameraHandler.post(()->{if(generation==attempt) tryNext(e.toString());});
+            cameraHandler.postDelayed(encoderWatchdog, WATCHDOG_INTERVAL_MS);
+        } catch (CameraAccessException e) {
+            cameraHandler.post(() -> { if (generation == attempt) cameraAccessFailed(e); });
+        } catch (SecurityException e) {
+            finish("Camera permission required");
+        } catch (Exception e) {
+            cameraHandler.post(() -> { if (generation == attempt) encoderFailed("Encoder setup failed", e); });
         }
+    }
+
+    private void checkEncoder() {
+        if (stopping || codec == null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastSampleMs >= ENCODER_TIMEOUT_MS) {
+            if (configuredPreview != null && !previewFailed) {
+                lastSampleMs = now;
+                fallBackToJpeg("No encoded video with local preview");
+            } else {
+                restartCapture("Encoder stopped producing video", false);
+                return;
+            }
+        }
+        cameraHandler.postDelayed(encoderWatchdog, WATCHDOG_INTERVAL_MS);
+    }
+
+    private void encoderFailed(String reason, Exception error) {
+        Log.w(TAG, reason, error);
+        restartCapture(reason, false);
+    }
+
+    private void cameraAccessFailed(CameraAccessException error) {
+        if (error.getReason() == CameraAccessException.CAMERA_DISABLED) {
+            finish("Camera access is disabled");
+        } else {
+            restartCapture("Camera temporarily unavailable", true);
+        }
+    }
+
+    private void restartCapture(String reason, boolean sameConfig) {
+        if (stopping) return;
+        if (sameConfig && currentConfig != null) configs.addFirst(currentConfig);
+        int attempt = ++generation;
+        releaseCapture();
+        if (configs.isEmpty() && workingConfig != null) {
+            if (!bufferedOnly || workingConfig.buffered) configs.add(workingConfig);
+            for (Config candidate : supportedConfigs) {
+                if (candidate != workingConfig && (!bufferedOnly || candidate.buffered)) configs.add(candidate);
+            }
+        }
+        if (configs.isEmpty()) {
+            finish(reason);
+            return;
+        }
+        int delay = 250;
+        if (sameConfig || workingConfig != null) {
+            delay = 1000 << reconnectAttempts;
+            reconnectAttempts = Math.min(reconnectAttempts + 1, 4);
+        }
+        Log.w(TAG, reason + "; reopening in " + delay + " ms");
+        status = "Reopening camera";
+        cameraHandler.postDelayed(() -> { if (generation == attempt) tryNext(reason); }, delay);
     }
 
     private void startEncoder(Config config) throws IOException {
@@ -277,15 +345,19 @@ public final class CameraService extends Service {
             }
             public void onOutputFormatChanged(MediaCodec c, MediaFormat mf) { if(c==codec) format=mf; }
             public void onError(MediaCodec c, MediaCodec.CodecException e) {
-                if(c==codec) { Log.w(TAG,e.getDiagnosticInfo(),e); tryNext(e.toString()); }
+                if (c == codec) encoderFailed("Encoder error", e);
             }
             public void onOutputBufferAvailable(MediaCodec c, int index, MediaCodec.BufferInfo bi) {
                 if (stopping || c!=codec) return;
                 try {
-                    if (bi.size > 0 && (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0)
-                        encode(c.getOutputBuffer(index), bi);
-                    c.releaseOutputBuffer(index, false);
-                } catch (Exception e) { finish(e.toString()); }
+                    try {
+                        if (bi.size > 0 && (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            encode(c.getOutputBuffer(index), bi);
+                        }
+                    } finally {
+                        c.releaseOutputBuffer(index, false);
+                    }
+                } catch (Exception e) { encoderFailed("Could not write camera segment", e); }
             }
         }, cameraHandler);
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -307,36 +379,62 @@ public final class CameraService extends Service {
             int slot=inputSlots.remove();
             try(Image target=codec.getInputImage(slot)) {
                 if(target==null) throw new IllegalStateException("Encoder lacks YUV input image");
-                for(int plane=0;plane<3;plane++) {
-                    Image.Plane src=frame.getPlanes()[plane], dst=target.getPlanes()[plane];
-                    ByteBuffer from=src.getBuffer(), to=dst.getBuffer();
-                    int w=frame.getWidth()>>(plane==0?0:1), h=frame.getHeight()>>(plane==0?0:1);
-                    int srcStart=from.position(), dstStart=to.position();
-                    for(int y=0;y<h;y++) {
-                        int a=srcStart+y*src.getRowStride(), b=dstStart+y*dst.getRowStride();
-                        if(src.getPixelStride()==1 && dst.getPixelStride()==1) {
-                            ByteBuffer row=from.duplicate(); row.position(a);row.limit(a+w);
-                            to.position(b);to.put(row);
-                        } else for(int x=0;x<w;x++) to.put(b+x*dst.getPixelStride(),from.get(a+x*src.getPixelStride()));
-                    }
-                }
+                Image.Plane[] src = frame.getPlanes(), dst = target.getPlanes();
+                int width = frame.getWidth(), height = frame.getHeight();
+                copyPlane(src[0], dst[0], width, height);
+                copyPlane(src[1], dst[1], width / 2, height / 2);
+                copyPlane(src[2], dst[2], width / 2, height / 2);
             }
             codec.queueInputBuffer(slot,0,frame.getWidth()*frame.getHeight()*3/2,pts,0);
-        } catch(Exception e) {Log.w(TAG,"YUV input failed",e); tryNext(e.toString());}
+        } catch (Exception e) { encoderFailed("YUV input failed", e); }
+    }
+
+    private static void copyPlane(Image.Plane source, Image.Plane target, int width, int height) {
+        ByteBuffer from = source.getBuffer(), to = target.getBuffer();
+        int srcStart = from.position(), dstStart = to.position();
+        int srcRow = source.getRowStride(), dstRow = target.getRowStride();
+        int srcPixel = source.getPixelStride(), dstPixel = target.getPixelStride();
+        if (srcPixel == 1 && dstPixel == 1) {
+            int limit = from.limit();
+            if (srcRow == width && dstRow == width) {
+                from.limit(srcStart + width * height);
+                to.put(from);
+            } else for (int row = 0; row < height; row++) {
+                int offset = srcStart + row * srcRow;
+                from.limit(offset + width);
+                from.position(offset);
+                to.position(dstStart + row * dstRow);
+                to.put(from);
+            }
+            from.limit(limit);
+        } else {
+            for (int row = 0; row < height; row++) {
+                int a = srcStart + row * srcRow, b = dstStart + row * dstRow;
+                for (int x = 0; x < width; x++) to.put(b + x * dstPixel, from.get(a + x * srcPixel));
+            }
+        }
     }
 
     private void connectCamera(int attempt) throws Exception {
         CameraManager manager = getSystemService(CameraManager.class);
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-            throw new IOException("Camera permission required");
+            throw new SecurityException("Camera permission required");
         manager.openCamera(cameraId, new CameraDevice.StateCallback() {
             public void onOpened(CameraDevice d) {
                 if (stopping || generation!=attempt) { d.close(); return; }
                 device=d;
                 configureCapture(previewFailed ? null : desiredPreview);
             }
-            public void onDisconnected(CameraDevice d) { d.close(); if(generation==attempt) finish("Camera disconnected"); }
-            public void onError(CameraDevice d, int error) { d.close(); if(generation==attempt) finish("Camera error " + error); }
+            public void onDisconnected(CameraDevice d) {
+                d.close();
+                if (generation == attempt) restartCapture("Camera disconnected", true);
+            }
+            public void onError(CameraDevice d, int error) {
+                d.close();
+                if (generation != attempt) return;
+                if (error == ERROR_CAMERA_DISABLED) finish("Camera access is disabled");
+                else restartCapture("Camera error " + error, true);
+            }
         }, cameraHandler);
     }
 
@@ -358,19 +456,21 @@ public final class CameraService extends Service {
                     captureSession = session;
                     configuring = false;
                     updateCapture();
-                    if (status.equals("Opening camera")) status = "Connecting to receiver";
+                    if (status.equals("Opening camera") || status.equals("Reopening camera")) {
+                        status = "Connecting to receiver";
+                    }
                 }
 
                 @Override public void onConfigureFailed(CameraCaptureSession session) {
                     session.close();
                     if (stopping || sessionVersion != version) return;
                     if (configuredPreview != null) fallBackToJpeg("Camera rejected simultaneous preview");
-                    else tryNext("Camera configuration failed");
+                    else restartCapture("Camera configuration failed", false);
                 }
             }, cameraHandler);
         } catch (Exception e) {
             if (target != null) fallBackToJpeg(e.toString());
-            else cameraHandler.post(() -> { if (sessionVersion == version) tryNext(e.toString()); });
+            else cameraHandler.post(() -> { if (sessionVersion == version) encoderFailed("Camera configuration failed", e); });
         }
     }
 
@@ -399,7 +499,7 @@ public final class CameraService extends Service {
                 } catch (Exception ignored) { }
             }
             if (wanted != null) fallBackToJpeg(requestError.toString());
-            else tryNext(requestError.toString());
+            else encoderFailed("Capture request failed", requestError);
         }
     }
 
@@ -436,26 +536,31 @@ public final class CameraService extends Service {
     private void fallBackToJpeg(String reason) {
         Log.w(TAG, "Using receiver preview: " + reason);
         previewFailed = true;
+        encoderOnly.add(currentConfig);
         configureCapture(null);
     }
 
     private void closeCaptureSession() {
         sessionVersion++;
         configuring = false;
-        localPreview = null;
-        if (captureSession != null) { captureSession.close(); captureSession = null; }
-        if (configuredPreview != null) { configuredPreview.leaveSession(); configuredPreview = null; }
+        if (activeService == this) localPreview = null;
+        if (captureSession != null) { closeResource(captureSession::close); captureSession = null; }
+        if (configuredPreview != null) { closeResource(configuredPreview::leaveSession); configuredPreview = null; }
     }
 
     private void encode(ByteBuffer bytes, MediaCodec.BufferInfo bi) throws IOException {
+        if (bytes == null) throw new IOException("Encoder returned an empty output buffer");
         long pts=bi.presentationTimeUs;
         if (mux!=null && (pts<=lastUs || pts-lastUs>2_000_000 || pts-startUs>9_000_000)) {
             Log.w(TAG,"Discontinuous encoder clock: previous=" + lastUs + ", current=" + pts + ", start=" + startUs);
             // Some camera surfaces supply invalid timestamps. Re-acquire through
             // ImageReader so that each new frame uses the phone's monotonic clock.
-            if (reader==null) configs.removeIf(config -> !config.buffered);
+            if (reader == null && supportedConfigs.stream().anyMatch(config -> config.buffered)) {
+                bufferedOnly = true;
+                configs.removeIf(config -> !config.buffered);
+            }
             final int attempt=generation;
-            cameraHandler.post(()->{if(generation==attempt) tryNext("Invalid encoder timestamps");});
+            cameraHandler.post(() -> { if (generation == attempt) restartCapture("Invalid encoder timestamps", false); });
             return;
         }
         boolean keyframe=(bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
@@ -468,54 +573,85 @@ public final class CameraService extends Service {
             mux=new MediaMuxer(writing.getPath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             track=mux.addTrack(format);
             mux.start();
+            muxStarted = true;
             nextSyncUs=pts+950_000;
         } else if (reader==null && mux!=null && pts>=nextSyncUs) {
-            Bundle request=new Bundle();
-            request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);
-            codec.setParameters(request);
+            codec.setParameters(syncRequest);
             nextSyncUs=pts+500_000;
         }
         if (mux!=null) {
-            MediaCodec.BufferInfo local=new MediaCodec.BufferInfo();
-            local.set(bi.offset, bi.size, pts-startUs, bi.flags);
-            mux.writeSampleData(track, bytes, local);
-            lastUs=pts;
+            if (segmentBytes + bi.size > MAX_SEGMENT_BYTES) throw new IOException("Camera segment exceeded size limit");
+            muxSample.set(bi.offset, bi.size, pts-startUs, bi.flags);
+            mux.writeSampleData(track, bytes, muxSample);
+            segmentBytes += bi.size;
+            lastSampleMs = SystemClock.elapsedRealtime();
+            lastUs = pts;
+            if (lastSampleMs - openedMs >= ENCODER_TIMEOUT_MS) reconnectAttempts = 0;
         }
     }
 
     private void seal(long endUs) {
-        if (mux==null) return;
-        MediaMuxer current=mux; mux=null;
-        try { current.stop(); } finally { current.release(); }
-        Chunk chunk=new Chunk(writing, seq++, startUs-initialUs, endUs-initialUs, segmentZone);
-        while (!uploads.offer(chunk)) {
-            Chunk old=uploads.poll();
-            if (old!=null) old.file.delete();
+        File file = writing;
+        MediaMuxer current = mux;
+        boolean hasSamples = muxStarted && segmentBytes > 0;
+        writing = null;
+        mux = null;
+        muxStarted = false;
+        segmentBytes = 0;
+        boolean complete = false;
+        try {
+            if (current != null && hasSamples) {
+                current.stop();
+                complete = true;
+            }
+        } finally {
+            if (current != null) closeResource(current::release);
+            if (!complete) discard(file);
         }
+        if (!complete) return;
+        workingConfig = currentConfig;
+        Chunk chunk = new Chunk(file, seq++, startUs-initialUs, endUs-initialUs, segmentZone);
+        while (!uploads.offer(chunk)) {
+            Chunk old = uploads.poll();
+            if (old != null) discard(old.file);
+        }
+    }
+
+    private void discard(File file) {
+        if (file != null && !file.delete() && file.exists()) Log.w(TAG, "Could not remove a temporary segment");
+    }
+
+    private void closeResource(Runnable close) {
+        try { close.run(); } catch (RuntimeException error) { Log.w(TAG, "Camera resource cleanup failed", error); }
     }
 
     private void finish(String error) {
         if (stopping) return;
-        stopping=true; failure=error; status=error==null ? "Finishing recording" : error;
-        releaseCapture();
-        captureDone=true;
+        stopping = true;
+        failure = error;
+        if (activeService == this) status = error == null ? "Finishing recording" : error;
+        try { releaseCapture(); } finally { captureDone = true; }
     }
 
     private void releaseCapture() {
+        cameraHandler.removeCallbacks(encoderWatchdog);
         closeCaptureSession();
-        if (device!=null) { device.close(); device=null; }
-        try { seal(lastUs+66_667); } catch(RuntimeException ignored) {}
+        if (device != null) { closeResource(device::close); device = null; }
+        closeResource(() -> seal(lastUs + 66_667));
         if (codec!=null) {
-            try { codec.stop(); } catch(RuntimeException ignored) {}
-            codec.release(); codec=null;
+            closeResource(codec::stop);
+            closeResource(codec::release);
+            codec = null;
         }
-        if (reader!=null) { reader.close(); reader=null; }
-        else if (surface!=null) surface.release();
+        if (reader != null) { closeResource(reader::close); reader = null; }
+        else if (surface != null) closeResource(surface::release);
         surface=null; format=null; previousInputUs=0; inputSlots.clear();
         if(initialUs>=0) { seq++; initialUs=-1; }
     }
 
     private void upload(Wire wire, String address, String token, boolean savedPairing) {
+        BitmapFactory.Options previewOptions = new BitmapFactory.Options();
+        previewOptions.inPreferredConfig = Bitmap.Config.RGB_565;
         try {
             while (!captureDone || !uploads.isEmpty()) {
                 Chunk c=uploads.poll(250, TimeUnit.MILLISECONDS);
@@ -523,20 +659,21 @@ public final class CameraService extends Service {
                 try {
                     for (int attempt=0; attempt<2; attempt++) {
                         try {
-                            Wire.Reply reply=wire.send(c.number,c.start,c.end,c.zone,c.file);
+                            boolean wantPreview = receiverPreviewNeeded();
+                            Wire.Reply reply = wire.send(c.number, c.start, c.end, c.zone, c.file, wantPreview);
                             if (!savedPairing) {
                                 rememberPairing(address, token);
                                 savedPairing = true;
                             }
-                            if (showsLocalPreview(localPreview)) {
-                                preview = null;
-                            } else {
-                                Bitmap frame=BitmapFactory.decodeByteArray(reply.preview,0,reply.preview.length);
-                                if (frame==null) throw new IOException("Invalid receiver preview");
-                                preview = frame;
+                            if (activeService == this && !stopping) {
+                                if (!receiverPreviewNeeded()) preview = null;
+                                else if (reply.preview.length > 0) {
+                                    Bitmap frame = BitmapFactory.decodeByteArray(reply.preview, 0, reply.preview.length, previewOptions);
+                                    if (frame != null && receiverPreviewNeeded()) preview = frame;
+                                }
+                                confirmed = c.zone;
+                                status = reply.status == null ? "Receiver connected" : reply.status;
                             }
-                            confirmed = c.zone;
-                            if (!stopping) status = reply.status == null ? "Receiver connected" : reply.status;
                             break;
                         } catch(Wire.HttpError e) {
                             Log.w(TAG,"Segment " + c.number + " (" + c.start + ".." + c.end + " us): " + e.getMessage());
@@ -545,17 +682,22 @@ public final class CameraService extends Service {
                                 cameraHandler.post(() -> finish("Pairing expired. Enter a new code."));
                                 break;
                             }
-                            status=e.getMessage(); break;
+                            if (!stopping) status=e.getMessage();
+                            break;
                         } catch(IOException e) {
-                            status="Reconnecting: " + e.getMessage();
+                            if (!stopping) status="Reconnecting: " + e.getMessage();
                             if (captureDone || !uploads.isEmpty()) break;
                         }
                     }
-                } finally { c.file.delete(); }
+                } finally { discard(c.file); }
             }
             try { wire.end(); } catch(IOException ignored) {}
         } catch(InterruptedException e) { Thread.currentThread().interrupt(); }
         finally { stopServiceOnMainThread(); }
+    }
+
+    private static boolean receiverPreviewNeeded() {
+        return previewVisible && !showsLocalPreview(localPreview);
     }
 
     private void clearRejectedPairing(String address, String token) {
@@ -572,6 +714,7 @@ public final class CameraService extends Service {
 
     @Override public void onDestroy() {
         activeService = null;
+        localPreview = null;
         if (cameraHandler!=null) {
             cameraHandler.post(() -> finish(null));
             cameraThread.quitSafely();

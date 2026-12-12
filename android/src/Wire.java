@@ -7,8 +7,10 @@ import java.util.UUID;
 
 /** The Android uploader and the cross-platform integration test use the same protocol client. */
 public final class Wire {
+    private static final byte[] EMPTY = new byte[0];
     private final String address, token;
     private final String session = UUID.randomUUID().toString().replace("-", "");
+    private final byte[] uploadBuffer = new byte[16384];
 
     public Wire(String address, String token) {
         this.address = address;
@@ -61,7 +63,7 @@ public final class Wire {
     }
 
     private static byte[] read(InputStream input, int limit) throws IOException {
-        if (input == null) return new byte[0];
+        if (input == null) return EMPTY;
         try (InputStream in = input; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[8192];
             int n;
@@ -74,6 +76,11 @@ public final class Wire {
     }
 
     public Reply send(long seq, long startUs, long endUs, String zone, File video) throws IOException {
+        return send(seq, startUs, endUs, zone, video, true);
+    }
+
+    public synchronized Reply send(long seq, long startUs, long endUs, String zone, File video,
+            boolean wantPreview) throws IOException {
         HttpURLConnection c = connection(Long.toString(seq));
         try {
             c.setFixedLengthStreamingMode(video.length());
@@ -81,14 +88,15 @@ public final class Wire {
             c.setRequestProperty("X-Start-Us", Long.toString(startUs));
             c.setRequestProperty("X-End-Us", Long.toString(endUs));
             c.setRequestProperty("X-Zone", zone);
+            if (!wantPreview) c.setRequestProperty("X-Preview", "none");
             try (InputStream in = new FileInputStream(video); OutputStream out = c.getOutputStream()) {
-                byte[] buf = new byte[16384];
                 int n;
-                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                while ((n = in.read(uploadBuffer)) != -1) out.write(uploadBuffer, 0, n);
             }
             int code = c.getResponseCode();
             if (code != 200) throw new HttpError(code, new String(read(c.getErrorStream(), 512), "UTF-8"));
-            return new Reply(c.getHeaderField("X-Camera-Status"), read(c.getInputStream(), 512000));
+            byte[] preview = c.getContentLength() == 0 ? EMPTY : read(c.getInputStream(), 512000);
+            return new Reply(c.getHeaderField("X-Camera-Status"), preview);
         } finally { c.disconnect(); }
     }
 
