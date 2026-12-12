@@ -26,7 +26,10 @@ def main():
         subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)], check=True)
         stamp.write_text(fingerprint + "\n")
     os.chdir(root)
-    os.execv(str(python), [str(python), "-u", "control.py", "--web", *sys.argv[1:]])
+    command = [str(python), "-u", "control.py", "--web", *sys.argv[1:]]
+    if os.name == "nt":
+        raise SystemExit(subprocess.call(command))
+    os.execv(str(python), command)
 
 
 if __name__ == "__main__":
