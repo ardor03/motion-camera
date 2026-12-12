@@ -35,6 +35,8 @@ Under **Camera setup**, use the default profile or enter a **New profile name** 
 - **Motion Camera app** — select this source, leave the bind address at `0.0.0.0` and port at `8766`, click **Save settings**, then **Start**. Install the bundled APK and enter the Linux LAN address and the six-digit pairing code displayed under **Live camera and recorder**. On the phone, tap **Connect camera**, draw the zone, and tap **Apply & monitor**.
 - **Android IP camera** — start streaming in the phone's IP-camera app. Choose **RTSP (H.264)** or **HTTP(S) MJPEG** to match its stream. Enter the direct **Camera URL** and credentials if required. Leave zone coordinates at `0, 0, 1, 1` for full frame, or enter fractional bounds. Click **Save settings**, then **Start**. Watch for **Camera connected** and the live preview in the browser.
 
+![Camera profile ready to start, with the recordings folder and GPU selected](docs/screenshots/camera-setup.png)
+
 ### 3. Verify recording, stop, and restart
 
 Allow at least 15 seconds for history to fill, move in the selected area, then leave it quiet for at least 15 seconds plus a few seconds for export. Open the newest MP4 in the **clips** subfolder of the chosen recording folder. Click **Stop** before closing the control panel so it can finalize any open clip.
@@ -84,9 +86,11 @@ For the native app, start the receiver first. From `hostname -I`, choose the add
 4. Drag across the preview and tap **Apply & monitor**. To watch the entire image, tap **Full frame** and then **Apply & monitor**. The status shows when the receiver acknowledges the selection. The app starts in preview mode on each new connection.
 5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in the `clips/` subfolder of your chosen recording folder. **Disconnect camera** and the notification's **Stop** action finish the session.
 
-<img src="docs/screenshots/android-monitor.png" width="300" alt="Motion Camera 2.0 on the Android emulator with a selected detection zone">
+![Browser control panel showing Running, Recording event and the active NVIDIA GPU](docs/screenshots/camera-recording.png)
 
-The green rectangle marks the detection zone in the Android emulator test. The moving white square is the test camera's motion source. This emulator lacks the four optional camera controls, so the app disables them.
+For a snapshot from the paired phone, open the receiver dashboard on the recorder at **http://127.0.0.1:8766/** using the default port. Sign in with the key from the recordings folder's `.pairing-key` file. The dashboard shows the latest phone frame, available disk space and recent clips.
+
+![Receiver dashboard showing the phone preview during motion, disk space and completed clips](docs/screenshots/receiver-event.png)
 
 To inspect the event index, change to your chosen recording folder and run this query.
 
@@ -96,15 +100,6 @@ sqlite3 -header -column events.sqlite3 \
 ~~~
 
 Times in the index are capture seconds relative to the phone's streaming session. Keyframes can add footage at either boundary. Startup, a changed zone, missing uploads or disconnection can shorten the available interval. A partial event has `complete=0`.
-
-## See what triggers a recording
-
-The included synthetic example watches the right half of the image.
-
-| Outside the zone at 5.5 s | Inside the zone at 22 s |
-| --- | --- |
-| ![Source frame showing a white box outside the monitored right half](docs/screenshots/outside-zone.png) | ![Exported clip showing the box inside the monitored right half](docs/screenshots/saved-event.png) |
-| The left-hand box produces no event. | The right-hand box produces one full-frame clip covering 6 to 38 seconds. |
 
 ## Recording and recovery
 
@@ -141,7 +136,7 @@ python -m unittest discover -s tests -v
 
 The suite includes an integration test that uses the same Java upload client as the Android app, checks the JPEG preview response and compares every decoded frame of the resulting clip with the source. A JDK enables that test.
 
-On 10 December 2026, the installed **Android 2.0** APK paired with an Ubuntu receiver using a one-time code. The test confirmed a local preview frame, receiver acknowledgment and a rectangle drawn on the emulator. Linux saved a 253-frame MP4 spanning 39.71 to 73.58 seconds for motion at 54.92 to 57.75 seconds. The recording included **15.21 seconds before motion and 15.83 seconds after**. [Successful run](https://github.com/ardor03/motion-camera/actions/runs/48472993603) · [Emulator screenshot and recorded MP4](https://github.com/ardor03/motion-camera/actions/runs/48472993603/artifacts/16365834176)
+On 10 December 2026, the installed **Android 2.0** APK paired with an Ubuntu receiver using a one-time code. The test confirmed a local preview frame, receiver acknowledgment and a rectangle drawn on the emulator. Linux saved a 253-frame MP4 spanning 39.71 to 73.58 seconds for motion at 54.92 to 57.75 seconds. The recording included **15.21 seconds before motion and 15.83 seconds after**. [Successful run](https://github.com/ardor03/motion-camera/actions/runs/48472993603)
 
 All 27 tests passed locally on Windows with an NVIDIA RTX 3050 Laptop GPU. Ubuntu CI ran the desktop test under Xvfb and skipped the hardware GPU test. Live RTSP and MJPEG loopback tests each produced a 32-second recording on the GPU detector. Physical-phone camera controls, sustained preview frame rate and overnight operation still need verification on deployment hardware.
 
