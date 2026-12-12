@@ -1,6 +1,8 @@
 """Single-phone LAN receiver. Run beside recorder.py on the Linux computer."""
 import argparse
+import diagnostics
 from collections import deque
+from dataclasses import dataclass
 import html
 import hmac
 import json
@@ -88,6 +90,15 @@ def parse_zone(value):
     return (x, y, r, b)
 
 
+@dataclass
+class PreparedUpload:
+    segment: Segment
+    zone: tuple | None
+    preview: bytes
+    status: str
+    completed: deque[Event]
+
+
 class Stream:
     def __init__(self, root, ffmpeg, zone, min_area, directory=None, processor="auto"):
         self.path = directory or (root / "phone-buffer" / uuid.uuid4().hex)
@@ -101,6 +112,7 @@ class Stream:
         self.clip_id = None
         self.journal = self.path / "event.json"
         self.started = None
+        self.prepared = None
 
     def checkpoint(self):
         if self.clock.active:
@@ -113,15 +125,32 @@ class Stream:
             tmp.replace(self.journal)
 
     def finish_event(self, event):
+        if self.clip_id is None:
+            self.clip_id = uuid.uuid4().hex
         self.archive.save(event, self.clip_id)
         self.journal.unlink(missing_ok=True)
         self.clip_id = None
 
-    def accept(self, data, begin, end, zone):
+    def commit_upload(self):
+        upload = self.prepared
+        while upload.completed:
+            self.finish_event(upload.completed[0])
+            upload.completed.popleft()
+        self.checkpoint()
+        self.archive.expire(upload.segment.end, self.clock)
+        self.prepared = None
+        return upload.preview, upload.status
+
+    def accept(self, data, begin, end, zone, want_preview=True):
         path = self.path / f"s-{begin:016d}-{end:016d}.mp4"
-        incoming = self.path / "incoming.tmp"
-        incoming.write_bytes(data)
         seg = Segment(path, begin / 1e6, end / 1e6)
+        if self.prepared is not None:
+            if self.prepared.segment != seg or self.prepared.zone != zone:
+                raise ValueError("Retry the previous camera segment first.")
+            return self.commit_upload()
+        incoming = self.path / "incoming.tmp"
+        preview = b""
+        incoming.write_bytes(data)
         try:
             with av.open(str(incoming), format="mp4") as media:
                 stream = media.streams.video[0]
@@ -136,12 +165,14 @@ class Stream:
                         if not frame.key_frame:
                             raise ValueError("Segment must start at a keyframe")
                         first = t
-                        width = min(512, frame.width)
-                        height = max(1, round(width*frame.height/frame.width))
-                        pixels = frame.reformat(width=width, height=height, format="bgr24").to_ndarray()
-                        ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                        if not ok:
-                            raise ValueError("Could not prepare preview")
+                        if want_preview:
+                            width = min(512, frame.width)
+                            height = max(1, round(width*frame.height/frame.width))
+                            pixels = frame.reformat(width=width, height=height, format="bgr24").to_ndarray()
+                            ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                            if not ok:
+                                raise ValueError("Could not prepare preview")
+                            preview = image.tobytes()
                     prior = t
                 if first is None or not -.002 <= seg.end-seg.start-(prior-first) <= .55:
                     raise ValueError("Camera timestamps disagree with segment bounds")
@@ -159,13 +190,12 @@ class Stream:
         if self.started is None:
             self.started = seg.start
         self.archive.segments.append(seg)
+        completed = deque()
         if zone is not None:
             for t, moving in self.detector.observations(seg):
                 finished = self.clock.observe(t, moving)
                 if finished:
-                    self.finish_event(finished)
-            self.checkpoint()
-        self.archive.expire(seg.end, self.clock.active)
+                    completed.append(finished)
         if zone is None:
             status = "Preview"
         elif self.clock.active:
@@ -174,10 +204,13 @@ class Stream:
             status = "Buffering history"
         else:
             status = "Monitoring"
-        return image.tobytes(), status
+        self.prepared = PreparedUpload(seg, zone, preview, status, completed)
+        return self.commit_upload()
 
     def close(self):
         try:
+            if self.prepared is not None:
+                self.commit_upload()
             if self.clock.active:
                 self.finish_event(self.clock.active)
         finally:
@@ -239,9 +272,10 @@ class Receiver:
     def idle(self):
         with self.lock:
             if self.stream and time.monotonic()-self.last_seen > 20:
+                diagnostics.log.warning("Camera idle timeout after seq=%s", self.seq)
                 self.close()
 
-    def receive(self, owner, seq, begin, end, zone, data):
+    def receive(self, owner, seq, begin, end, zone, data, want_preview=True):
         with self.lock:
             if self.stopped:
                 raise RuntimeError("Receiver is stopping")
@@ -253,8 +287,10 @@ class Receiver:
             if seq < self.seq:
                 raise ValueError("Old camera segment")
             if shutil.disk_usage(self.root).free < self.reserve + len(data):
+                diagnostics.log.warning("Upload paused: disk reserve reached")
                 raise OSError("Recorder disk reserve reached")
             if self.stream and (seq != self.seq+1 or self.end != begin):
+                diagnostics.log.warning("Upload gap: previous_seq=%s next_seq=%s", self.seq, seq)
                 self.close()
             if self.stream is None:
                 self.stream = Stream(self.root, self.ffmpeg, zone, self.min_area, processor=self.processor)
@@ -262,13 +298,26 @@ class Receiver:
             self.last_seen = time.monotonic()
             previous_status = self.result[1] if self.result else None
             try:
-                self.result = self.stream.accept(data, begin, end, zone)
+                self.result = self.stream.accept(data, begin, end, zone,
+                                                 want_preview or self.preview is None or
+                                                 time.monotonic() >= self.next_dashboard_frame)
             except Exception:
                 if self.result is None:
                     self.close()
                 raise
-            self.preview, self.status = self.result
+            self.last_seen = time.monotonic()
+            frame, self.status = self.result
+            if frame:
+                self.preview = frame
+                self.next_dashboard_frame = self.last_seen + 5
+            if not want_preview:
+                self.result = b"", self.status
             self.seq, self.end = seq, end
+            if seq % 60 == 0:
+                diagnostics.log.info("Upload seq=%s duration_ms=%.0f size_bytes=%s buffered_segments=%s",
+                                     seq, (end-begin)/1000, len(data), len(self.stream.archive.segments))
+            if self.result[1] != previous_status:
+                diagnostics.log.info("Camera state=%s seq=%s", self.result[1], seq)
             if previous_status is None:
                 print("Camera connected", flush=True)
             if self.result[1] != previous_status:
@@ -483,7 +532,18 @@ class Handler(BaseHTTPRequestHandler):
             target = (root / clip.group(1)).resolve()
             if target.parent != root or not target.is_file():
                 return self.reply(404)
-            return self.reply(200, target.read_bytes(), "video/mp4")
+            try:
+                with target.open("rb") as video:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(os.fstat(video.fileno()).st_size))
+                    self.end_headers()
+                    shutil.copyfileobj(video, self.wfile, length=64 * 1024)
+            except FileNotFoundError:
+                return self.reply(404)
+            except (ConnectionError, TimeoutError):
+                pass
+            return
         return self.reply(404)
 
     def do_POST(self):
@@ -550,7 +610,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(size)
             if len(data) != size:
                 raise ValueError("Incomplete upload")
-            frame, status = receiver.receive(owner, int(action), begin, end, zone, data)
+            want_preview = self.headers.get("X-Preview") != "none"
+            frame, status = receiver.receive(owner, int(action), begin, end, zone, data, want_preview)
             self.reply(200, frame, "image/jpeg", status)
         except FileExistsError as exc:
             self.reply(409, str(exc).encode())
@@ -558,7 +619,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(422, str(exc).encode()[:180])
         except (ConnectionError, TimeoutError):
             return
-        except Exception:
+        except Exception as exc:
+            diagnostics.failure("Camera upload", exc)
             logging.exception("Camera segment failed")
             self.reply(503, b"Recorder error; check Linux terminal and disk space")
 
@@ -588,7 +650,11 @@ class Server(ThreadingHTTPServer):
         self.session_lock = threading.RLock()
 
     def service_actions(self):
-        self.receiver.idle()
+        try:
+            self.receiver.idle()
+        except Exception as exc:
+            diagnostics.failure("Idle session export", exc)
+            logging.exception("Could not finalize idle camera session. Keeping footage for recovery.")
 
 
 def main():
@@ -601,6 +667,7 @@ def main():
     p.add_argument("--processor", choices=("gpu", "auto", "cpu"), default="auto")
     p.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
+    diagnostics.start(args.output, "receiver")
     try:
         config = load_config(args.output / "settings.json", dict(
             min_area=args.min_area, reserve_mb=args.reserve_mb, processor=args.processor))

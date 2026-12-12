@@ -1,4 +1,5 @@
 """Motion Camera controls. Run with python control.py or python control.py --web."""
+import diagnostics
 import ipaddress
 import base64
 import json
@@ -187,6 +188,8 @@ def event_from_output(line, url):
         return 'pin', pairing[1]
     if line == 'Pairing code used':
         return 'pin-used', ''
+    if line == 'WARNING Camera connection lost. Reconnecting.':
+        return 'camera', 'Reconnecting…'
     if line in ('Camera connected', 'Camera disconnected'):
         return 'camera', line
     if line.startswith('Camera status: '):
@@ -244,7 +247,10 @@ class Worker:
                     if event is not None:
                         self.events.put(event)
         finally:
-            self.drained.set()
+            try:
+                diagnostics.worker_exit(self.profile["output"], self.process.wait(), self.stop_started is not None)
+            finally:
+                self.drained.set()
 
     def stop(self):
         if self.stop_started is not None:
@@ -285,13 +291,12 @@ class Worker:
 
 
 class PreviewWorker:
-    """Decode a low-rate preview without blocking the Tk event loop."""
+    """Read the recorder's latest JPEG without opening another camera connection."""
 
     def __init__(self, profile):
-        self.url = camera_url(profile)
+        self.path = Path(profile['output']).expanduser().absolute() / 'preview.jpg'
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
-        self.container = None
         self.frame = None
         self.frame_number = 0
         self.connected = False
@@ -303,13 +308,6 @@ class PreviewWorker:
 
     def stop(self):
         self.stop_event.set()
-        with self.lock:
-            container = self.container
-        if container is not None:
-            try:
-                container.close()
-            except Exception:
-                pass
 
     def snapshot(self):
         with self.lock:
@@ -320,43 +318,23 @@ class PreviewWorker:
             with self.lock:
                 self.error = 'Preview requires the project Python dependencies. Run pip install -r requirements.txt.'
             return
-        scheme = urlsplit(self.url).scheme.lower()
-        options = {'timeout': '5000000'}
-        if scheme in ('rtsp', 'rtsps'):
-            options['rtsp_transport'] = 'tcp'
-        container = None
-        try:
-            container = av.open(self.url, mode='r', options=options)
-            with self.lock:
-                self.container = container
-                self.connected = True
-            last_frame = 0.0
-            for frame in container.decode(video=0):
-                if self.stop_event.is_set():
-                    break
-                now = time.monotonic()
-                if now - last_frame < 0.20:
+        last_modified = None
+        while not self.stop_event.wait(.2):
+            try:
+                modified = self.path.stat().st_mtime_ns
+                if modified == last_modified:
                     continue
-                last_frame = now
-                width = min(frame.width, 640)
-                height = max(1, round(frame.height * width / frame.width))
-                rgb = frame.reformat(width=width, height=height, format='rgb24').to_ndarray()
-                ppm = f'P6\n{width} {height}\n255\n'.encode('ascii') + rgb.tobytes()
-                with self.lock:
-                    self.frame = ppm
-                    self.frame_number += 1
-        except Exception as exc:
-            detail = event_from_output(f'ERROR {exc}', self.url)
+                with av.open(str(self.path), format='mjpeg') as image:
+                    frame = next(image.decode(video=0))
+                rgb = frame.to_ndarray(format='rgb24')
+            except (OSError, av.FFmpegError, StopIteration):
+                continue
+            last_modified = modified
+            ppm = f'P6\n{frame.width} {frame.height}\n255\n'.encode('ascii') + rgb.tobytes()
             with self.lock:
-                self.error = detail[1] if detail else 'Could not open the camera preview.'
-        finally:
-            if container is not None:
-                try:
-                    container.close()
-                except Exception:
-                    pass
-            with self.lock:
-                self.container = None
+                self.frame = ppm
+                self.frame_number += 1
+                self.connected = True
 
 
 def phone_address(profile):
@@ -606,7 +584,7 @@ class CameraControl:
             self.preview_message('Live preview stopped.')
 
     def refresh_preview(self):
-        if self.preview_worker is None:
+        if self.preview_worker is None or self.camera.get() != 'Camera connected':
             return
         number, ppm, connected, error = self.preview_worker.snapshot()
         if ppm is not None and number != self.preview_frame_number:
@@ -881,6 +859,12 @@ class CameraControl:
             self.state.set('Running')
         elif kind == 'camera':
             self.camera.set(value)
+            if self.worker.profile['source'] != 'android':
+                if value == 'Reconnecting…':
+                    self.state.set('Reconnecting')
+                    self.preview_message('Reconnecting to camera…')
+                elif value == 'Camera connected':
+                    self.state.set('Running')
 
     def tick(self):
         if self.worker:

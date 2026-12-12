@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import os
+import select
 from pathlib import Path
 import threading
 import time
@@ -166,11 +167,17 @@ class ControlManager:
                 self.notice = value
             elif kind == 'pin':
                 self.pin = value
+            elif kind == 'pin-used':
+                self.pin = 'Used'
             elif kind == 'processor':
                 self.device = value
                 self.state = 'Running'
             elif kind == 'camera':
                 self.camera = value
+                if self.state != 'Stopping' and value == 'Reconnecting…':
+                    self.state = 'Reconnecting'
+                elif self.state == 'Reconnecting' and value == 'Camera connected':
+                    self.state = 'Running'
 
     def monitor(self):
         while not self.closed.is_set():
@@ -223,14 +230,17 @@ class ControlManager:
                 'source': profile['source'],
             }
 
-    def preview_data(self):
+    def preview_data(self, previous=None):
         with self.lock:
             path = self.preview_file
-        if path is None or not path.is_file():
+        if path is None:
             return None, None
         try:
             stat = path.stat()
-            return stat.st_mtime_ns, path.read_bytes()
+            marker = (path, stat.st_mtime_ns)
+            if marker == previous:
+                return marker, None
+            return marker, path.read_bytes()
         except (OSError, ValueError):
             return None, None
 
@@ -318,6 +328,7 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 <div class="stat"><span class="muted">State</span><strong id="state">{esc(status['state'])}</strong></div>
 <div class="stat"><span class="muted">Camera</span><strong id="camera">{esc(status['camera'])}</strong></div>
 <div class="stat"><span class="muted">Processor</span><strong id="device">{esc(status['device'])}</strong></div></div>
+<p id="pairing" {"" if status["source"] == "android" else "hidden"}>Pairing code <strong id="pin">{esc(status["pin"])}</strong></p>
 <div class="preview">{preview}</div>
 <div class="buttons"><form id="stream-action" method="post" action="{stream_action}"><button id="stream-button" class="{stream_class}">{stream_label}</button></form></div>
 <p id="notice" class="muted">{esc(status['notice'])}</p><p class="muted">Saved clips are in the configured recordings folder under <code>clips/</code>.</p>
@@ -335,7 +346,7 @@ try {{ settingsHidden=localStorage.getItem('motion-camera-settings-hidden')==='1
 setSettingsHidden(settingsHidden);
 settingsToggle.addEventListener('click', () => setSettingsHidden(!settingsPanel.hidden));
 setInterval(async () => {{ try {{ const s=await fetch('/api/status').then(r=>r.json());
-document.getElementById('state').textContent=s.state; document.getElementById('camera').textContent=s.camera;
+document.getElementById('pin').textContent=s.pin; document.getElementById('state').textContent=s.state; document.getElementById('camera').textContent=s.camera;
 document.getElementById('device').textContent=s.device; document.getElementById('notice').textContent=s.notice || '';
 const streamAction=document.getElementById('stream-action'); const streamButton=document.getElementById('stream-button');
 const running=Boolean(s.running); streamAction.action=running?'/stop':'/start'; streamButton.textContent=running?'Stop':'Start';
@@ -384,13 +395,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, b'Not found', 'text/plain; charset=utf-8')
 
     def preview_stream(self):
+        self.connection.settimeout(5)
         self.send_response(200)
         self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         previous = None
         while not self.manager.closed.is_set():
-            marker, data = self.manager.preview_data()
+            marker, data = self.manager.preview_data(previous)
             if data is not None and marker != previous:
                 try:
                     self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\n'
@@ -400,7 +412,10 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
                 previous = marker
-            time.sleep(.10)
+            # A closed tab makes the socket readable even when the camera is
+            # offline and there are no frames to write.
+            if select.select([self.connection], [], [], .10)[0]:
+                return
 
     def do_POST(self):
         path = urlsplit(self.path).path

@@ -1,5 +1,6 @@
 """Motion recording for a local H.264 file, RTSP camera, or HTTP MJPEG camera."""
 import argparse
+import diagnostics
 import csv
 import json
 import logging
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 
 import av
 import cv2
+from capture_state import CaptureState, cleanup_abandoned_buffers
 from events import EventClock
 from gpu import OpenCLMotion, runtime as gpu_runtime
 
@@ -166,12 +168,11 @@ class Archive:
         logging.info("Saved %s (%.2f to %.2f s, %s)", final.name, start, end,
                      "complete" if complete else "partial")
 
-    def expire(self, newest, active):
-        cutoff = newest - 30
-        if active:
-            cutoff = min(cutoff, active.start)
+    def expire(self, newest, clock):
+        cutoff = clock.history_cutoff(newest)
         while self.segments and self.segments[0].end <= cutoff:
-            self.segments.popleft().path.unlink()
+            self.segments[0].path.unlink(missing_ok=True)
+            self.segments.popleft()
 
 
 def capture_command(source, ffmpeg, preview_file=None):
@@ -203,10 +204,10 @@ def capture_command(source, ffmpeg, preview_file=None):
                "-map", "0:v:0", *encoding, "-f", "segment", "-segment_time", "1",
                "-segment_list", "pipe:1", "-segment_list_type", "csv", "-reset_timestamps", "1",
                "seg-%09d.mp4"]
-    if preview_file is not None and scheme in ("rtsp", "rtsps", "http", "https"):
-        preview_file = os.fspath(preview_file)
-        command += ["-map", "0:v:0", "-vf", "fps=5,scale=640:-2", "-q:v", "5",
-                    "-f", "image2", "-update", "1", "-atomic_writing", "1", preview_file]
+    if preview_file is not None and scheme:
+        command += ["-y", "-map", "0:v:0", "-vf", "fps=5,scale=640:360:force_original_aspect_ratio=decrease",
+                    "-q:v", "5", "-f", "image2", "-update", "1", "-atomic_writing", "1",
+                    str(Path(preview_file).absolute())]
     return command, bool(scheme)
 
 
@@ -238,20 +239,57 @@ def stop_capture(proc):
         pass
 
 
+class CameraInterrupted(RuntimeError):
+    def __init__(self, error, connected):
+        super().__init__(str(error))
+        self.error = error
+        self.connected = connected
+
+
 def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=256, *,
            stop_requested=None, preview_file=None):
     if reserve_mb < 0:
         raise ValueError("The free disk reserve must be zero or greater.")
-    detector, clock = Detector(zone, min_area, processor), EventClock()
-    logging.info("Processor: %s", processor_description(detector.processor))
+    processor = resolve_processor(processor)
+    logging.info("Processor: %s", processor_description(processor))
+    diagnostics.log.info("Motion processor=%s reserve_mib=%s", processor, reserve_mb)
     command, live = capture_command(source, ffmpeg, preview_file)
-    reserve = reserve_mb * 1024 ** 2
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=True)
+    cleanup_abandoned_buffers(root / "buffer")
+    has_connected = False
+    delay = 1
+    while not (stop_requested and stop_requested()):
+        try:
+            record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb, stop_requested)
+            return
+        except CameraInterrupted as interruption:
+            if stop_requested and stop_requested():
+                return
+            if interruption.connected:
+                has_connected = True
+                delay = 1
+                logging.warning("Camera connection lost. Reconnecting.")
+            if not has_connected:
+                raise interruption.error from None
+            diagnostics.log.warning("Retrying camera in %ss", delay)
+            deadline = time.monotonic() + delay
+            while not (stop_requested and stop_requested()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(.2, remaining))
+            delay = min(delay * 2, 10)
+
+
+def record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb, stop_requested):
+    reserve = reserve_mb * 1024 ** 2
     if shutil.disk_usage(root).free <= reserve:
         raise OSError(f"Free disk space is below the {reserve_mb} MiB reserve.")
+    detector, clock = Detector(zone, min_area, processor), EventClock()
     session = root / "buffer" / uuid.uuid4().hex
     session.mkdir(parents=True)
+    capture_state = CaptureState(session)
     (root / "clips").mkdir(exist_ok=True)
     db = sqlite3.connect(root / "events.sqlite3", timeout=15)
     proc = None
@@ -270,6 +308,7 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
         # FFmpeg can print URL usernames, passwords, and query tokens in errors.
         proc = subprocess.Popen(command, cwd=session, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL if live else None, text=True, **isolation)
+        capture_state.started(proc.pid)
         rows = Queue(maxsize=8)
         reader = Thread(target=capture_rows, args=(proc.stdout, rows, cancelled), daemon=True)
         reader.start()
@@ -314,11 +353,15 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
             for t, positive in observations:
                 finished = clock.observe(t, positive)
                 if finished:
+                    capture_state.preserve(True)
                     archive.save(finished)
-            archive.expire(seg.end, clock.active)
+            capture_state.preserve(clock.active is not None)
+            archive.expire(seg.end, clock)
         if clock.active:
             archive.save(clock.active)
         status = proc.wait()
+        diagnostics.log.info("FFmpeg exit=%s connected=%s stalled=%s low_disk=%s last_segment_end=%s",
+                             status, connected, timed_out, low_disk, previous_end)
         if low_disk:
             capture_error = OSError(f"Recording stopped because free disk space reached the {reserve_mb} MiB reserve.")
         elif capture_error is None and (stopping is None or timed_out):
@@ -349,6 +392,8 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
     if live or capture_error is None:
         shutil.rmtree(session)
     if capture_error is not None:
+        if live and not low_disk:
+            raise CameraInterrupted(capture_error, connected)
         raise capture_error
 
 
@@ -373,6 +418,7 @@ def main():
     if not binary:
         p.error("FFmpeg is required on PATH or via --ffmpeg")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    diagnostics.start(args.output, "recorder")
     source = os.environ.pop("MOTION_CAMERA_URL", "") if args.source == "-" else args.source
     if not source:
         p.error("Set MOTION_CAMERA_URL to the camera URL when the source is '-'.")
@@ -385,6 +431,7 @@ def main():
                stop_requested=lambda: stopped.is_set() or (args.stop_file and args.stop_file.exists()),
                preview_file=args.preview_file)
     except (OSError, ValueError, RuntimeError, av.FFmpegError) as error:
+        diagnostics.failure("Capture", error)
         logging.error("%s", error)
         raise SystemExit(1) from None
 

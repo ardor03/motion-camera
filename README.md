@@ -1,11 +1,12 @@
 # Motion Camera
 
-Use an Android phone as a stationary camera and a Linux computer as the recorder. Draw a rectangle on the phone to choose which movement triggers a clip. Each MP4 keeps the full camera frame, starting **15 seconds before the first detected movement** and ending **15 seconds after the last**. Another movement within the quiet period extends the same clip.
+Use an Android phone as a stationary camera and a Linux computer as the recorder. Draw a rectangle on the phone to choose which movement triggers a clip. Each MP4 keeps the full camera frame, starting **15 seconds before the first detected movement** and ending **15 seconds after the last**. Nearby motion extends the event. Sustained motion is saved in overlapping parts.
 
 ## Set up on Linux
 
-Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8766. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
-Use Ubuntu 24.04. Put both devices on the same trusted LAN or private VPN. The native app uses HTTP on TCP port 8766. Its credentials and video travel in cleartext.
+These commands target Ubuntu 24.04. Connect the phone and Linux machine to the same trusted LAN or private VPN. The native phone sends video over HTTP on TCP 8766. The control panel opens locally on port 8767.
+
+### 1. Install and launch the receiver
 
 ~~~sh
 sudo apt update
@@ -20,17 +21,42 @@ hostname -I
 python control.py --web
 ~~~
 
-For an existing checkout, run `git pull --ff-only` first. Open `http://127.0.0.1:8767/` in a browser after starting the browser control panel. Tkinter is optional; `python control.py` remains available as a legacy desktop control panel, while `python control.py --web` is the recommended setup.
+Open **http://127.0.0.1:8767/** in a browser on the Linux machine. Keep the terminal running. For GPU detection, check that `clinfo -l` in the previous step lists your GPU. The GPU requires its vendor's OpenCL driver. The web control panel works without Tkinter.
 
-The camera can be added, configured, and selected entirely in the browser:
+### 2. Choose one camera source
 
-1. In **Camera to use**, click **Add camera** and give the camera a name.
-2. Select **Android IP camera — RTSP (H.264)** or **Android IP camera — HTTP(S) MJPEG**.
-3. Enter the stream URL supplied by the Android camera app, then choose the recordings folder with **Browse…**.
-4. Set the detection zone, motion area, disk reserve, and processor, then click **Apply settings** or **Start**.
-5. Use the **Camera to use** dropdown to switch profiles. If the recorder is already running, click **Apply & restart** to start the selected camera.
+Under **Camera setup**, use the default profile or enter a **New profile name** and click **Add profile**. Enter a writable Linux path in **Recordings folder**, choose the processor, and set the disk reserve.
 
-RTSP and HTTP MJPEG profiles show a continuous live preview in the browser after **Start**. The same FFmpeg capture process writes the one-second recording segments and an atomic latest JPEG for the browser preview, so the preview does not open a second camera connection. The status panel also shows the device used for detection and the connection state. Restarting interrupts capture, which can shorten the current event.
+- **Motion Camera app** — select this source, leave the bind address at `0.0.0.0` and port at `8766`, click **Save settings**, then **Start**. Install the bundled APK and enter the Linux LAN address and the six-digit pairing code displayed under **Live camera and recorder**. On the phone, tap **Connect camera**, draw the zone, and tap **Apply & monitor**.
+- **Android IP camera** — start streaming in the phone's IP-camera app. Choose **RTSP (H.264)** or **HTTP(S) MJPEG** to match its stream. Enter the direct **Camera URL** and credentials if required. Leave zone coordinates at `0, 0, 1, 1` for full frame, or enter fractional bounds. Click **Save settings**, then **Start**. Watch for **Camera connected** and the live preview in the browser.
+
+### 3. Verify recording, stop, and restart
+
+Allow at least 15 seconds for history to fill, move in the selected area, then leave it quiet for at least 15 seconds plus a few seconds for export. Open the newest MP4 in the **clips** subfolder of the chosen recording folder. Click **Stop** before closing the control panel so it can finalize any open clip.
+
+On later runs, use these commands from the repository directory.
+
+~~~sh
+. .venv/bin/activate
+python control.py --web
+~~~
+
+Open the same browser address, select the saved profile, then click **Start**. To update an existing install, stop capture, close the control panel, run `git pull --ff-only` and `python -m pip install -r requirements-gpu.txt` in the active environment, then restart the panel. Install the updated APK over the previous version.
+
+### If the stream stops
+
+Each backend writes timestamps and its process ID in the recording folder under **logs**. For a third-party IP camera, inspect `recorder.log` for FFmpeg exit status, stalls, disk reserve and reconnect attempts. For the native app, inspect `receiver.log` for status changes, missing upload sequences, buffer counts and export failures. When launched through the panel, `supervisor.log` records the backend exit code and whether Stop was requested. Each log rotates at 1 MiB and keeps two older copies.
+
+~~~sh
+cd "$HOME/Videos/Motion Camera"   # substitute your chosen recording folder
+ls -lh logs/
+tail -n 100 logs/recorder.log     # IP camera
+tail -n 100 logs/receiver.log     # native Android app
+tail -n 20 logs/supervisor.log    # backend process exits
+du -sh buffer phone-buffer clips 2>/dev/null
+~~~
+
+For a sudden Linux process exit, compare the time in the supervisor log with `journalctl -k --since "1 hour ago"` for kernel or out-of-memory events. For a native phone failure, connect it with USB debugging enabled and run `adb logcat -d -s MotionCapture AndroidRuntime`. Match the failure time to the Linux log.
 
 One profile runs at a time. The browser control panel defaults to `~/Videos/Motion Camera` and stores profiles, including any camera URL credentials, in `~/.config/motion-camera/settings.json` or the configured XDG directory. Linux restricts this file to the current user. For an IP camera, enter the four fractional zone coordinates; **Full frame** is `0, 0, 1, 1`.
 
@@ -78,7 +104,9 @@ The included synthetic example watches the right half of the image.
 
 ## Recording and recovery
 
-The phone uses Camera2 and independently decodable H.264 MP4 segments up to 720p. Linux keeps approximately 30 seconds of recent history, analyzes the selected region and exports clips with FFmpeg. The phone retries interrupted uploads with a bounded queue. The receiver splits the session at gaps, closes idle sessions after 20 seconds, and recovers acknowledged active events after a restart. After a zone change the detector warms up again. The receiver stops accepting video at its configured disk reserve (256 MiB by default). Manage retention of completed clips on the Linux machine.
+The phone uses Camera2 and independently decodable H.264 MP4 segments up to 720p. Linux keeps approximately 16 seconds of idle video history on disk, analyzes the selected region and exports clips with FFmpeg. The phone retries interrupted uploads with a bounded queue. The receiver splits the session at gaps, closes idle sessions after 20 seconds, and recovers acknowledged active events after a restart. After a zone change the detector warms up again. The receiver stops accepting video at its configured disk reserve (256 MiB by default). During continuous motion, the recorder exports a part after about 60 seconds of confirmed movement and 15 seconds of following footage. Consecutive parts overlap by about 30 seconds. Temporary segment storage scales with bitrate and keyframe spacing. Completed clips stay in the selected recordings folder until you remove them.
+
+Android 2.1 limits the upload queue to three segments, skips downloading preview images while showing a local preview or while hidden, and retries temporary camera interruptions. An interrupted stream can leave a gap in the timeline. Established RTSP and MJPEG streams reconnect with a fresh history buffer. To update an existing installation, pull the latest receiver code, restart it, and install the bundled APK over the previous version.
 
 | Symptom | What to check |
 | --- | --- |
