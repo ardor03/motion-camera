@@ -2,6 +2,16 @@
 
 Use an Android phone as a stationary camera and a Linux computer as the recorder. Draw a rectangle on the phone to choose which movement triggers a clip. Each MP4 keeps the full camera frame, starting **15 seconds before the first detected movement** and ending **15 seconds after the last**. Nearby motion extends the event. Sustained motion is saved in overlapping parts.
 
+## Launch from the repository
+
+Run this command from the repository folder on your Linux machine.
+
+~~~sh
+python3.12 launch.py
+~~~
+
+Open **http://127.0.0.1:8767/** on Linux, select your camera profile and click **Start**. The first launch creates `.venv` and installs the Python dependencies. Later launches reuse it, including after a reboot. The launcher refreshes dependencies when the requirements files change. First-time Linux users should install the system packages below.
+
 ## Set up on Linux
 
 These commands target Ubuntu 24.04. Connect the phone and Linux machine to the same trusted LAN or private VPN. The native phone sends video over HTTP on TCP 8766. The control panel opens locally on port 8767.
@@ -13,15 +23,10 @@ sudo apt update
 sudo apt install git python3.12 python3.12-venv ffmpeg sqlite3 ocl-icd-libopencl1 clinfo
 git clone https://github.com/ardor03/motion-camera.git
 cd motion-camera
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-gpu.txt
-clinfo -l
-hostname -I
-python control.py --web
+python3.12 launch.py
 ~~~
 
-Open **http://127.0.0.1:8767/** in a browser on the Linux machine. Keep the terminal running. For GPU detection, check that `clinfo -l` in the previous step lists your GPU. The GPU requires its vendor's OpenCL driver. The web control panel works without Tkinter.
+Open **http://127.0.0.1:8767/** in a browser on the Linux machine. Keep the terminal running. For GPU detection, check that `clinfo -l` lists your GPU. The GPU requires its vendor's OpenCL driver. The web control panel works without Tkinter.
 
 ### 2. Choose one camera source
 
@@ -37,11 +42,10 @@ Allow at least 15 seconds for history to fill, move in the selected area, then l
 On later runs, use these commands from the repository directory.
 
 ~~~sh
-. .venv/bin/activate
-python control.py --web
+python3.12 launch.py
 ~~~
 
-Open the same browser address, select the saved profile, then click **Start**. To update an existing install, stop capture, close the control panel, run `git pull --ff-only` and `python -m pip install -r requirements-gpu.txt` in the active environment, then restart the panel. Install the updated APK over the previous version.
+Open the same browser address, select the saved profile, then click **Start**. To update an existing install, stop capture, close the control panel, run `git pull --ff-only`, then restart with `python3.12 launch.py`. Install the updated APK over the previous version.
 
 ### If the stream stops
 
