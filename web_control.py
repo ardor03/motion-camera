@@ -246,6 +246,9 @@ def dashboard(manager):
         profiles = sorted(manager.profiles, key=str.casefold)
         selected = manager.selected
     status = manager.status()
+    stream_action = '/stop' if status['running'] else '/start'
+    stream_label = 'Stop' if status['running'] else 'Start'
+    stream_class = 'secondary' if status['running'] else ''
     source_options = ''.join(
         f'<option value="{esc(key)}"{" selected" if profile["source"] == key else ""}>'
         f'{esc(label)}</option>' for key, label in SOURCES.items())
@@ -273,6 +276,8 @@ h1 {{ margin:0 0 4px; }} h2 {{ font-size:18px; margin:0 0 14px; }} p,.muted {{ c
 label {{ display:block; color:var(--muted); font-size:13px; margin:12px 0 5px; }}
 input,select {{ width:100%; background:#10171a; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }}
 .two {{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }}
+.section-heading {{ display:flex; align-items:center; justify-content:space-between; gap:12px; }}
+.section-heading h2 {{ margin-bottom:0; }}
 button {{ border:0; border-radius:8px; padding:10px 14px; background:var(--accent); color:#09201c; font-weight:700; cursor:pointer; }}
 button.secondary {{ background:transparent; color:var(--text); border:1px solid var(--line); }}
 .buttons {{ display:flex; gap:8px; flex-wrap:wrap; margin-top:18px; }}
@@ -285,7 +290,9 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 </style></head><body><main>
 <h1>Motion Camera</h1><p>Browser control panel — recording and live preview use the same FFmpeg capture.</p>
 {notice}
-<div class="grid"><section class="card"><h2>Camera setup</h2>
+<div class="grid"><section class="card"><div class="section-heading"><h2>Camera setup</h2>
+<button type="button" class="secondary" id="settings-toggle" aria-expanded="true">Hide settings</button></div>
+<div id="settings-panel">
 <form method="post" action="/select"><label>Camera profile</label><select name="profile" onchange="this.form.submit()">{profile_options}</select></form>
 <form method="post" action="/save">
 <input type="hidden" name="profile" value="{esc(selected)}">
@@ -305,20 +312,34 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 <div class="buttons"><button>Save settings</button></div></form>
 <form method="post" action="/new"><label>New profile name</label><div class="two"><input name="name" placeholder="Front door"><button>Add profile</button></div></form>
 <form method="post" action="/delete" class="buttons"><button class="secondary">Delete selected profile</button></form>
+</div>
 </section>
 <section class="card"><h2>Live camera and recorder</h2><div class="stats">
 <div class="stat"><span class="muted">State</span><strong id="state">{esc(status['state'])}</strong></div>
 <div class="stat"><span class="muted">Camera</span><strong id="camera">{esc(status['camera'])}</strong></div>
 <div class="stat"><span class="muted">Processor</span><strong id="device">{esc(status['device'])}</strong></div></div>
 <div class="preview">{preview}</div>
-<div class="buttons"><form method="post" action="/start"><button>Start</button></form>
-<form method="post" action="/stop"><button class="secondary">Stop</button></form></div>
+<div class="buttons"><form id="stream-action" method="post" action="{stream_action}"><button id="stream-button" class="{stream_class}">{stream_label}</button></form></div>
 <p id="notice" class="muted">{esc(status['notice'])}</p><p class="muted">Saved clips are in the configured recordings folder under <code>clips/</code>.</p>
 </section></div>
 <script>
+const settingsPanel=document.getElementById('settings-panel');
+const settingsToggle=document.getElementById('settings-toggle');
+function setSettingsHidden(hidden) {{
+settingsPanel.hidden=hidden; settingsToggle.textContent=hidden?'Show settings':'Hide settings';
+settingsToggle.setAttribute('aria-expanded', String(!hidden));
+try {{ localStorage.setItem('motion-camera-settings-hidden', hidden?'1':'0'); }} catch (_) {{}}
+}}
+let settingsHidden=false;
+try {{ settingsHidden=localStorage.getItem('motion-camera-settings-hidden')==='1'; }} catch (_) {{}}
+setSettingsHidden(settingsHidden);
+settingsToggle.addEventListener('click', () => setSettingsHidden(!settingsPanel.hidden));
 setInterval(async () => {{ try {{ const s=await fetch('/api/status').then(r=>r.json());
 document.getElementById('state').textContent=s.state; document.getElementById('camera').textContent=s.camera;
 document.getElementById('device').textContent=s.device; document.getElementById('notice').textContent=s.notice || '';
+const streamAction=document.getElementById('stream-action'); const streamButton=document.getElementById('stream-button');
+const running=Boolean(s.running); streamAction.action=running?'/stop':'/start'; streamButton.textContent=running?'Stop':'Start';
+streamButton.classList.toggle('secondary', running);
 }} catch (_) {{}} }}, 1000);
 </script></main></body></html>'''.encode('utf-8')
 
