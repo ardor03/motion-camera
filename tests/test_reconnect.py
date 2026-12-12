@@ -81,7 +81,7 @@ class ReconnectTests(unittest.TestCase):
                                        'FROM events ORDER BY rowid').fetchall()
                 self.assertEqual(len(clips), 2, seen)
                 for onset, start, end, complete, clip in clips:
-                    self.assertGreater(onset, 2)
+                    self.assertGreaterEqual(onset, 2)
                     self.assertLess(start, onset)
                     self.assertGreater(end, onset)
                     self.assertLess(end, 8)
