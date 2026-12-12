@@ -73,6 +73,14 @@ class CameraInputs(unittest.TestCase):
         self.assertEqual(command[command.index("-rtsp_transport") + 1], "tcp")
         self.assertEqual(command[command.index("-c:v") + 1], "copy")
 
+    def test_live_capture_can_write_atomic_preview(self):
+        command, live = capture_command("rtsp://192.168.1.50:8554/camera", "ffmpeg", "/tmp/preview.jpg")
+        self.assertTrue(live)
+        self.assertEqual(command[-5:-3], ["-update", "1"])
+        self.assertEqual(command[-3:-1], ["-atomic_writing", "1"])
+        self.assertIn("-atomic_writing", command)
+        self.assertEqual(command[-1], "/tmp/preview.jpg")
+
     def test_mjpeg_motion_is_saved_as_partial_h264_when_stopped(self):
         stop = Event()
         frames = []
@@ -110,7 +118,8 @@ class CameraInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "archive"
             record(url, output, (.4, 0, 1, 1), 45, os.environ.get("FFMPEG", "ffmpeg"), "cpu",
-                   stop_requested=stop.is_set)
+                   stop_requested=stop.is_set, preview_file=output / "preview.jpg")
+            self.assertTrue((output / "preview.jpg").is_file())
             with closing(sqlite3.connect(output / "events.sqlite3")) as db:
                 rows = db.execute(
                     "SELECT first_motion, last_motion, requested_start, requested_end, "

@@ -49,6 +49,12 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(env['MOTION_CAMERA_URL'], url)
                 self.assertEqual(command[command.index('--stop-file') + 1], str(stop))
 
+        profile = dict(default_profile(), source='rtsp', url='rtsp://camera:8554/live',
+                       username='camera user', password='p@ss:word')
+        _, env = worker_command(profile, stop)
+        self.assertEqual(env['MOTION_CAMERA_URL'],
+                         'rtsp://camera%20user:p%40ss%3Aword@camera:8554/live')
+
     def test_source_and_region_validation(self):
         for changes in ({'source': 'mjpeg', 'url': 'rtsp://cam/stream'}, {'port': '70000'},
                         {'bind': 'camera.local'}, {'min_area': 'nan'}, {'reserve_mb': '-1'},
