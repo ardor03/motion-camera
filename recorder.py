@@ -174,7 +174,7 @@ class Archive:
             self.segments.popleft().path.unlink()
 
 
-def capture_command(source, ffmpeg):
+def capture_command(source, ffmpeg, preview_file=None):
     source = os.fspath(source)
     scheme = source.partition("://")[0].lower() if "://" in source else ""
     if scheme:
@@ -203,6 +203,10 @@ def capture_command(source, ffmpeg):
                "-map", "0:v:0", *encoding, "-f", "segment", "-segment_time", "1",
                "-segment_list", "pipe:1", "-segment_list_type", "csv", "-reset_timestamps", "1",
                "seg-%09d.mp4"]
+    if preview_file is not None and scheme in ("rtsp", "rtsps", "http", "https"):
+        preview_file = os.fspath(preview_file)
+        command += ["-map", "0:v:0", "-vf", "fps=5,scale=640:-2", "-q:v", "5",
+                    "-f", "image2", "-update", "1", "-atomic_writing", "1", preview_file]
     return command, bool(scheme)
 
 
@@ -235,12 +239,12 @@ def stop_capture(proc):
 
 
 def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=256, *,
-           stop_requested=None):
+           stop_requested=None, preview_file=None):
     if reserve_mb < 0:
         raise ValueError("The free disk reserve must be zero or greater.")
     detector, clock = Detector(zone, min_area, processor), EventClock()
     logging.info("Processor: %s", processor_description(detector.processor))
-    command, live = capture_command(source, ffmpeg)
+    command, live = capture_command(source, ffmpeg, preview_file)
     reserve = reserve_mb * 1024 ** 2
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -357,6 +361,7 @@ def main():
     p.add_argument("--ffmpeg", default=os.environ.get("FFMPEG", "ffmpeg"))
     p.add_argument("--processor", choices=("auto", "gpu", "cpu"), default="auto")
     p.add_argument("--reserve-mb", type=int, default=256, help="Minimum free disk space to keep in MiB")
+    p.add_argument("--preview-file", type=Path, help="Continuously update a latest JPEG for a live viewer")
     p.add_argument("--stop-file", type=Path, help="Finalize the recording when this file is created")
     args = p.parse_args()
     left, top, right, bottom = args.zone
@@ -377,7 +382,8 @@ def main():
     try:
         record(source, args.output, args.zone, args.min_area, str(Path(binary).resolve()),
                args.processor, args.reserve_mb,
-               stop_requested=lambda: stopped.is_set() or (args.stop_file and args.stop_file.exists()))
+               stop_requested=lambda: stopped.is_set() or (args.stop_file and args.stop_file.exists()),
+               preview_file=args.preview_file)
     except (OSError, ValueError, RuntimeError, av.FFmpegError) as error:
         logging.error("%s", error)
         raise SystemExit(1) from None

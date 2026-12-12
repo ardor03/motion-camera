@@ -1,5 +1,6 @@
-"""Native desktop controls for Motion Camera. Run with python control.py."""
+"""Motion Camera controls. Run with python control.py or python control.py --web."""
 import ipaddress
+import base64
 import json
 import math
 import os
@@ -13,22 +14,36 @@ import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, font, messagebox, simpledialog, ttk
-from urllib.parse import unquote, urlsplit
+try:
+    import tkinter as tk
+    from tkinter import filedialog, font, messagebox, simpledialog, ttk
+except ModuleNotFoundError:
+    # The browser control panel does not need Tkinter.
+    tk = filedialog = font = messagebox = simpledialog = ttk = None
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+try:
+    import av
+except ImportError:
+    av = None
 
 
 WORKSPACE = Path(__file__).resolve().parent
-SOURCES = {'android': 'Motion Camera app', 'rtsp': 'RTSP (H.264)', 'mjpeg': 'HTTP(S) (MJPEG)'}
+SOURCES = {
+    'android': 'Motion Camera app',
+    'rtsp': 'Android IP camera — RTSP (H.264)',
+    'mjpeg': 'Android IP camera — HTTP(S) MJPEG',
+}
 PROCESSORS = {'gpu': 'GPU required', 'auto': 'Auto (GPU or CPU)', 'cpu': 'CPU only'}
 FULL = ('0', '0', '1', '1')
-FIELDS = ('source', 'url', 'output', 'bind', 'port', 'min_area', 'reserve_mb', 'processor')
+FIELDS = ('source', 'url', 'username', 'password', 'output', 'bind', 'port', 'min_area', 'reserve_mb', 'processor')
 PAIRING_SECONDS = 600
 STOP_GRACE_SECONDS = 18
 
 
 def default_profile():
-    return dict(source='android', url='', output=str(Path.home() / 'Videos' / 'Motion Camera'),
+    return dict(source='android', url='', username='', password='',
+                output=str(Path.home() / 'Videos' / 'Motion Camera'),
                 bind='0.0.0.0', port='8766', zone=FULL, min_area='45', reserve_mb='256', processor='gpu')
 
 
@@ -91,6 +106,34 @@ def parse_zone(values):
     return left, top, right, bottom
 
 
+def camera_url(profile):
+    """Return the source URL with optional separate UI credentials applied."""
+    url = profile['url'].strip()
+    username = profile.get('username', '').strip()
+    password = profile.get('password', '')
+    if not username and not password:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        # Let the normal URL validation below report the useful error.
+        return url
+    if not host:
+        return url
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    login = quote(username, safe='')
+    if username or password:
+        login += ':' + quote(password, safe='')
+        login += '@'
+    netloc = login + host
+    if port is not None:
+        netloc += f':{port}'
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def worker_command(profile, stop_file):
     source = profile['source']
     output = profile['output'].strip()
@@ -121,7 +164,7 @@ def worker_command(profile, stop_file):
         return command + [str(WORKSPACE / 'receiver.py'), '--bind', str(bind), '--port', str(port)] + common, env
     if source not in ('rtsp', 'mjpeg'):
         raise ValueError('Choose a camera source.')
-    url = profile['url'].strip()
+    url = camera_url(profile)
     schemes = {'rtsp'} if source == 'rtsp' else {'http', 'https'}
     try:
         parts = urlsplit(url)
@@ -133,6 +176,7 @@ def worker_command(profile, stop_file):
         raise ValueError(f'Enter a camera URL starting with {scheme}.') from None
     zone = parse_zone(profile['zone'])
     env['MOTION_CAMERA_URL'] = url
+    common += ['--preview-file', str(output_path / 'preview.jpg')]
     return command + [str(WORKSPACE / 'recorder.py'), '-', '--zone', *map(str, zone)] + common, env
 
 
@@ -240,6 +284,81 @@ class Worker:
         return None
 
 
+class PreviewWorker:
+    """Decode a low-rate preview without blocking the Tk event loop."""
+
+    def __init__(self, profile):
+        self.url = camera_url(profile)
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.container = None
+        self.frame = None
+        self.frame_number = 0
+        self.connected = False
+        self.error = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        with self.lock:
+            container = self.container
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+    def snapshot(self):
+        with self.lock:
+            return self.frame_number, self.frame, self.connected, self.error
+
+    def run(self):
+        if av is None:
+            with self.lock:
+                self.error = 'Preview requires the project Python dependencies. Run pip install -r requirements.txt.'
+            return
+        scheme = urlsplit(self.url).scheme.lower()
+        options = {'timeout': '5000000'}
+        if scheme in ('rtsp', 'rtsps'):
+            options['rtsp_transport'] = 'tcp'
+        container = None
+        try:
+            container = av.open(self.url, mode='r', options=options)
+            with self.lock:
+                self.container = container
+                self.connected = True
+            last_frame = 0.0
+            for frame in container.decode(video=0):
+                if self.stop_event.is_set():
+                    break
+                now = time.monotonic()
+                if now - last_frame < 0.20:
+                    continue
+                last_frame = now
+                width = min(frame.width, 640)
+                height = max(1, round(frame.height * width / frame.width))
+                rgb = frame.reformat(width=width, height=height, format='rgb24').to_ndarray()
+                ppm = f'P6\n{width} {height}\n255\n'.encode('ascii') + rgb.tobytes()
+                with self.lock:
+                    self.frame = ppm
+                    self.frame_number += 1
+        except Exception as exc:
+            detail = event_from_output(f'ERROR {exc}', self.url)
+            with self.lock:
+                self.error = detail[1] if detail else 'Could not open the camera preview.'
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+            with self.lock:
+                self.container = None
+
+
 def phone_address(profile):
     bind = profile['bind'].strip()
     if bind == '0.0.0.0':
@@ -257,6 +376,9 @@ class CameraControl:
         self.root = root
         self.path = path if path is not None else settings_path()
         self.worker = self.pending = None
+        self.preview_worker = None
+        self.preview_image = None
+        self.preview_frame_number = -1
         self.pin_until = 0
         self.closing = False
         self.error = ''
@@ -276,6 +398,7 @@ class CameraControl:
         self.pin = tk.StringVar(root, '—')
         self.pin_note = tk.StringVar(root, 'Start the receiver to generate a code.')
         self.address = tk.StringVar(root)
+        self.show_password = tk.BooleanVar(root, False)
         self.notice = tk.StringVar(root, self.error)
         self.draw_origin = None
         self.draw_target = None
@@ -328,11 +451,11 @@ class CameraControl:
         selector = ttk.Frame(body, padding=(14, 9))
         selector.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 12))
         selector.columnconfigure(1, weight=1)
-        ttk.Label(selector, text='Camera profile').grid(row=0, column=0, padx=(0, 12))
+        ttk.Label(selector, text='Camera to use').grid(row=0, column=0, padx=(0, 12))
         self.profile_box = ttk.Combobox(selector, textvariable=self.profile_name, state='readonly')
         self.profile_box.grid(row=0, column=1, sticky='ew')
         self.profile_box.bind('<<ComboboxSelected>>', self.select_profile)
-        ttk.Button(selector, text='New', command=self.new_profile).grid(row=0, column=2, padx=(10, 5))
+        ttk.Button(selector, text='Add camera', command=self.new_profile).grid(row=0, column=2, padx=(10, 5))
         ttk.Button(selector, text='Remove', command=self.remove_profile).grid(row=0, column=3)
 
         source = ttk.Frame(body, padding=15)
@@ -356,21 +479,32 @@ class CameraControl:
         self.ip_fields = ttk.Frame(source)
         self.ip_fields.grid(row=2, column=0, sticky='ew')
         self.ip_fields.columnconfigure(0, weight=1)
-        self.field(self.ip_fields, 'Camera URL', 'url', 0, show='•')
+        self.ip_fields.columnconfigure(1, weight=1)
+        self.field(self.ip_fields, 'Camera URL', 'url', 0, columnspan=2)
+        self.url_note = ttk.Label(self.ip_fields, style='Muted.TLabel', wraplength=340)
+        self.url_note.grid(row=2, column=0, columnspan=2, sticky='w', pady=(1, 0))
+        credentials = ttk.Frame(self.ip_fields)
+        credentials.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+        credentials.columnconfigure(0, weight=1)
+        credentials.columnconfigure(1, weight=1)
+        self.field(credentials, 'Username (optional)', 'username', 0, padding=(0, 8))
+        self.password_entry = self.field(credentials, 'Password (optional)', 'password', 0, column=1, show='•')
+        ttk.Checkbutton(credentials, text='Show password', variable=self.show_password,
+                        command=self.toggle_password).grid(row=2, column=1, sticky='w', pady=(2, 0))
         zone_controls = ttk.Frame(self.ip_fields)
-        zone_controls.grid(row=2, column=0, sticky='ew', pady=(10, 3))
+        zone_controls.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(10, 3))
         zone_controls.columnconfigure(0, weight=1)
         ttk.Label(zone_controls, text='Detection zone').grid(row=0, column=0, sticky='w')
         ttk.Button(zone_controls, text='Full frame', command=lambda: self.set_zone(FULL)).grid(row=0, column=1)
         self.diagram = tk.Canvas(self.ip_fields, background='#deebf3', highlightthickness=0,
                                  height=112, width=230, cursor='crosshair')
-        self.diagram.grid(row=3, column=0, sticky='ew')
+        self.diagram.grid(row=5, column=0, columnspan=2, sticky='ew')
         self.diagram.bind('<Configure>', self.redraw)
         self.diagram.bind('<ButtonPress-1>', self.drag_start)
         self.diagram.bind('<B1-Motion>', self.drag_move)
         self.diagram.bind('<ButtonRelease-1>', self.drag_end)
         coordinates = ttk.Frame(self.ip_fields)
-        coordinates.grid(row=4, column=0, sticky='ew', pady=(5, 0))
+        coordinates.grid(row=6, column=0, columnspan=2, sticky='ew', pady=(5, 0))
         for i, label in enumerate(('Left', 'Top', 'Right', 'Bottom')):
             coordinates.columnconfigure(i, weight=1)
             ttk.Label(coordinates, text=label).grid(row=0, column=i, sticky='w')
@@ -404,6 +538,7 @@ class CameraControl:
         runtime = ttk.Frame(right, padding=15)
         runtime.grid(row=1, column=0, sticky='nsew', pady=(12, 0))
         runtime.columnconfigure(1, weight=1)
+        runtime.rowconfigure(4, weight=1)
         ttk.Label(runtime, text='Recorder status', style='Heading.TLabel').grid(row=0, column=0, columnspan=2, sticky='w')
         ttk.Label(runtime, textvariable=self.running_profile, style='Muted.TLabel', wraplength=300).grid(
             row=1, column=0, columnspan=2, sticky='w', pady=(2, 7))
@@ -411,6 +546,10 @@ class CameraControl:
         ttk.Label(runtime, textvariable=self.device, wraplength=215).grid(row=2, column=1, sticky='w')
         ttk.Label(runtime, text='Camera').grid(row=3, column=0, sticky='w', padx=(0, 14))
         ttk.Label(runtime, textvariable=self.camera).grid(row=3, column=1, sticky='w')
+        self.preview_label = tk.Label(runtime, text='Live preview starts when the camera is running.',
+                                     background='#10171a', foreground='#d9e3e5',
+                                     anchor='center', justify='center')
+        self.preview_label.grid(row=4, column=0, columnspan=2, sticky='nsew', pady=(12, 0))
         self.pairing = ttk.Frame(source)
         self.pairing.grid(row=3, column=0, sticky='new', pady=(24, 0))
         ttk.Separator(self.pairing).grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 12))
@@ -435,10 +574,54 @@ class CameraControl:
         self.start_button = ttk.Button(footer, text='Start', style='Action.TButton', command=self.start)
         self.start_button.grid(row=0, column=3)
 
-    def field(self, parent, label, field, row, column=0, padding=(0, 0), show=''):
-        ttk.Label(parent, text=label).grid(row=row, column=column, sticky='w', pady=(3, 3), padx=padding)
-        ttk.Entry(parent, textvariable=self.inputs[field], width=12, show=show).grid(
-            row=row + 1, column=column, sticky='ew', padx=padding)
+    def field(self, parent, label, field, row, column=0, padding=(0, 0), show='', columnspan=1):
+        ttk.Label(parent, text=label).grid(row=row, column=column, columnspan=columnspan,
+                                           sticky='w', pady=(3, 3), padx=padding)
+        entry = ttk.Entry(parent, textvariable=self.inputs[field], width=12, show=show)
+        entry.grid(
+            row=row + 1, column=column, columnspan=columnspan, sticky='ew', padx=padding)
+        return entry
+
+    def toggle_password(self):
+        self.password_entry.configure(show='' if self.show_password.get() else '•')
+
+    def preview_message(self, message):
+        self.preview_image = None
+        self.preview_frame_number = -1
+        self.preview_label.configure(image='', text=message)
+
+    def start_preview(self, profile):
+        self.stop_preview(False)
+        self.preview_message('Connecting to camera preview…')
+        self.preview_worker = PreviewWorker(profile)
+        self.preview_worker.start()
+
+    def stop_preview(self, show_message=True):
+        if self.preview_worker is not None:
+            self.preview_worker.stop()
+            self.preview_worker = None
+        self.preview_image = None
+        self.preview_frame_number = -1
+        if show_message:
+            self.preview_message('Live preview stopped.')
+
+    def refresh_preview(self):
+        if self.preview_worker is None:
+            return
+        number, ppm, connected, error = self.preview_worker.snapshot()
+        if ppm is not None and number != self.preview_frame_number:
+            try:
+                self.preview_image = tk.PhotoImage(
+                    data=base64.b64encode(ppm).decode('ascii'), format='PPM')
+            except tk.TclError as exc:
+                self.preview_message(f'Could not display preview: {exc}')
+            else:
+                self.preview_frame_number = number
+                self.preview_label.configure(image=self.preview_image, text='')
+        elif error and self.preview_image is None:
+            self.preview_message(f'Preview unavailable:\n{error}')
+        elif connected and self.preview_image is None:
+            self.preview_label.configure(text='Connected; waiting for video frame…')
 
     def set_zone(self, values):
         for var, value in zip(self.coords, values):
@@ -519,9 +702,17 @@ class CameraControl:
         if self.inputs['source'].get() == SOURCES['android']:
             self.ip_fields.grid_remove()
             self.native_fields.grid()
+            if self.preview_worker is None:
+                self.preview_message('Live preview is supplied by the phone app.')
         else:
             self.native_fields.grid_remove()
             self.ip_fields.grid()
+            if self.inputs['source'].get() == SOURCES['rtsp']:
+                self.url_note.configure(text='Enter the Android camera app’s RTSP URL, including its port and path.')
+            else:
+                self.url_note.configure(text='Enter the Android camera app’s direct HTTP or HTTPS MJPEG URL.')
+            if self.preview_worker is None:
+                self.preview_message('Start the camera to show its live preview.')
         self.buttons()
 
     def store(self, selected, profiles):
@@ -616,6 +807,10 @@ class CameraControl:
         self.camera.set('Connecting…' if profile['source'] != 'android' else 'Waiting for phone')
         self.reset_pin('Starting receiver…')
         self.address.set(phone_address(profile) if profile['source'] == 'android' else '')
+        if profile['source'] == 'android':
+            self.preview_message('Live preview is supplied by the phone app.')
+        else:
+            self.start_preview(profile)
         self.buttons()
 
     def start(self):
@@ -646,6 +841,7 @@ class CameraControl:
         self.pin_note.set(detail)
 
     def request_stop(self):
+        self.stop_preview()
         self.worker.stop()
         self.state.set('Stopping')
         self.reset_pin('Stopping receiver…')
@@ -660,6 +856,7 @@ class CameraControl:
         if self.closing:
             return
         self.closing = True
+        self.stop_preview(False)
         if self.worker:
             self.stop()
         else:
@@ -696,6 +893,7 @@ class CameraControl:
             if code is not None:
                 stopped = self.worker.stop_started is not None
                 self.worker = None
+                self.stop_preview(False)
                 self.device.set('—')
                 self.camera.set('—')
                 self.address.set('')
@@ -716,6 +914,7 @@ class CameraControl:
                         if not self.error:
                             self.notice.set('The recorder did not close cleanly.' if stopped else
                                             f'Recorder exited (status {code}). Check the camera and recorder setup.')
+        self.refresh_preview()
         if self.pin_until and time.monotonic() >= self.pin_until:
             self.reset_pin('Code expired. Restart the receiver to issue a fresh code.')
         self.buttons()
@@ -723,6 +922,12 @@ class CameraControl:
 
 
 def main():
+    if '--web' in sys.argv:
+        from web_control import main as web_main
+        web_main([argument for argument in sys.argv[1:] if argument != '--web'])
+        return
+    if tk is None:
+        raise SystemExit('Tkinter is unavailable. Run "python control.py --web" for the browser panel.')
     root = tk.Tk()
     app = CameraControl(root)
 

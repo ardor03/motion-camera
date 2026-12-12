@@ -5,11 +5,11 @@ Use an Android phone as a stationary camera and a Linux computer as the recorder
 ## Set up on Linux
 
 Use Ubuntu 24.04 or a machine with Python 3.12 and FFmpeg. Put both devices on the same trusted LAN. The native app sends H.264 MP4 segments and receives preview images through one HTTP connection per upload on TCP port 8766. The pairing key and video travel over the local network in cleartext. Keep this port on the trusted LAN or use a private VPN.
-Use Ubuntu 24.04 with a desktop session for the configuration window. Put both devices on the same trusted LAN or private VPN. The native app uses HTTP on TCP port 8765. Its credentials and video travel in cleartext.
+Use Ubuntu 24.04. Put both devices on the same trusted LAN or private VPN. The native app uses HTTP on TCP port 8766. Its credentials and video travel in cleartext.
 
 ~~~sh
 sudo apt update
-sudo apt install git python3.12 python3.12-venv python3-tk ffmpeg sqlite3 ocl-icd-libopencl1 clinfo
+sudo apt install git python3.12 python3.12-venv ffmpeg sqlite3 ocl-icd-libopencl1 clinfo
 git clone https://github.com/ardor03/motion-camera.git
 cd motion-camera
 python3.12 -m venv .venv
@@ -17,12 +17,22 @@ python3.12 -m venv .venv
 python -m pip install -r requirements-gpu.txt
 clinfo -l
 hostname -I
-python control.py
+python control.py --web
 ~~~
 
-For an existing checkout, run `git pull --ff-only` first. In **Camera profile**, choose **New** to name a camera. Select its source and click **Browse** to choose the recording folder. Lower **Motion area** to detect smaller movements. Set a disk reserve and click **Start**. The status panel shows the device used for detection and the connection state. Use **Apply & restart** to switch the running camera or apply changes. Restarting interrupts capture, which can shorten the current event.
+For an existing checkout, run `git pull --ff-only` first. Open `http://127.0.0.1:8767/` in a browser after starting the browser control panel. Tkinter is optional; `python control.py` remains available as a legacy desktop control panel, while `python control.py --web` is the recommended setup.
 
-One profile runs at a time. The desktop defaults to `~/Videos/Motion Camera` and stores profiles, including any camera URL credentials, in `~/.config/motion-camera/settings.json` or the configured XDG directory. Linux restricts this file to the current user. For an IP camera, drag on the zone diagram or enter the four fractional coordinates. **Full frame** resets the selection.
+The camera can be added, configured, and selected entirely in the browser:
+
+1. In **Camera to use**, click **Add camera** and give the camera a name.
+2. Select **Android IP camera — RTSP (H.264)** or **Android IP camera — HTTP(S) MJPEG**.
+3. Enter the stream URL supplied by the Android camera app, then choose the recordings folder with **Browse…**.
+4. Set the detection zone, motion area, disk reserve, and processor, then click **Apply settings** or **Start**.
+5. Use the **Camera to use** dropdown to switch profiles. If the recorder is already running, click **Apply & restart** to start the selected camera.
+
+RTSP and HTTP MJPEG profiles show a continuous live preview in the browser after **Start**. The same FFmpeg capture process writes the one-second recording segments and an atomic latest JPEG for the browser preview, so the preview does not open a second camera connection. The status panel also shows the device used for detection and the connection state. Restarting interrupts capture, which can shorten the current event.
+
+One profile runs at a time. The browser control panel defaults to `~/Videos/Motion Camera` and stores profiles, including any camera URL credentials, in `~/.config/motion-camera/settings.json` or the configured XDG directory. Linux restricts this file to the current user. For an IP camera, enter the four fractional zone coordinates; **Full frame** is `0, 0, 1, 1`.
 
 The desktop defaults to **GPU required**. Check that `clinfo -l` lists a GPU and install the GPU vendor's OpenCL driver if needed. This mode stops with an error if the kernels cannot initialize. **Auto** tries the GPU first and reports CPU fallback. **CPU only** runs the OpenCV detector. The GPU handles downsampling, the motion model, zone evaluation, noise filtering and motion decisions. Video decoding, MP4 handling, JPEG previews and MJPEG transcoding can still use the CPU. The GPU detector counts filtered moving pixels across the zone. OpenCV uses the largest moving contour. Check sensitivity when changing processors.
 
@@ -31,15 +41,15 @@ The desktop defaults to **GPU required**. Check that `clinfo -l` lists a GPU and
 | Source | What to enter | Where to select the zone |
 | --- | --- | --- |
 | Motion Camera app | On Linux, listen on `0.0.0.0` or a specific local interface. On the phone, use the Linux LAN address and port. | Drag on the phone preview. |
-| Android IP camera with RTSP | Paste the camera app's H.264 stream URL, for example `rtsp://192.168.1.40:8554/live`. Select a short keyframe interval and disable B-frames at the source. | Set the rectangle on Linux. |
-| Android IP camera with HTTP MJPEG | Start the other camera app's server and paste the direct video URL, for example `http://192.168.1.40:8080/video`. FFmpeg converts MJPEG to H.264. | Set the rectangle on Linux. |
+| Android IP camera with RTSP | Paste the camera app's H.264 stream URL, for example `rtsp://192.168.1.40:8554/live`. Enter the optional username and password in their separate fields. Select a short keyframe interval and disable B-frames at the source. | Set the rectangle on Linux. |
+| Android IP camera with HTTP MJPEG | Start the other camera app's server and paste the direct video URL, for example `http://192.168.1.40:8080/video`. Enter the optional username and password in their separate fields. FFmpeg converts MJPEG to H.264. | Set the rectangle on Linux. |
 
-For the native app, start the receiver first. From `hostname -I`, choose the address reachable on the phone's Wi-Fi network. Allow TCP 8765 from the phone through the Linux firewall if needed. For an IP camera, Linux connects to the phone using the exact endpoint supplied by its camera app. Use the IP camera's own credentials and image controls. A URL with credentials may be visible to local users with permission to inspect the FFmpeg process.
+For the native app, start the receiver first. From `hostname -I`, choose the address reachable on the phone's Wi-Fi network. Allow TCP 8766 from the phone through the Linux firewall if needed. For an IP camera, Linux connects to the phone using the exact endpoint supplied by its camera app. Use the IP camera's own credentials and image controls. A URL with credentials may be visible to local users with permission to inspect the FFmpeg process.
 
 ## Install and connect the phone
 
 1. On Android 8 or later, sign in to GitHub with access to this repository and open [MotionCamera.apk](android/MotionCamera.apk). Download the raw file and install it. Android may ask you to allow installs from the browser or Files app. Alternatively, with a USB debugging connection, run `adb install -r android/MotionCamera.apk` from the cloned repository.
-2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8765`, and the six-digit code shown on Linux. Tap **Connect camera** and grant camera permission. Each code works once for ten minutes. Restart the receiver for a fresh code. The phone remembers the credential for reconnection. Keep `.pairing-key` private in the recording folder.
+2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8766`, and the six-digit code shown on Linux. Tap **Connect camera** and grant camera permission. Each code works once for ten minutes. Restart the receiver for a fresh code. The phone remembers the credential for reconnection. Keep `.pairing-key` private in the recording folder.
 3. Wait for **Preview**. The app displays a local Camera2 feed on devices that can capture and preview together. The receiver's periodic JPEG is a fallback. Adjust contrast, focus, night mode and grayscale where the phone supports them. Mount the phone so the saved view has the orientation you want.
 4. Drag across the preview and tap **Apply & monitor**. To watch the entire image, tap **Full frame** and then **Apply & monitor**. The status shows when the receiver acknowledges the selection. The app starts in preview mode on each new connection.
 5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in the `clips/` subfolder of your chosen recording folder. **Disconnect camera** and the notification's **Stop** action finish the session.
