@@ -13,7 +13,32 @@ from control import CameraControl, SOURCES, default_profile, event_from_output, 
 from control import save_settings, worker_command
 
 
+class FakeWorker:
+    def __init__(self, name, profile):
+        self.name, self.profile = name, profile
+        self.stop_started = None
+        self.events = SimpleQueue()
+        self.events.put(('processor', 'CPU (OpenCV)'))
+        if profile['source'] == 'android':
+            self.events.put(('pin', '012345'))
+
+    def poll(self):
+        return 0 if self.stop_started is not None else None
+
+    def stop(self):
+        self.stop_started = 1
+
+
 class ControlTests(unittest.TestCase):
+    def hidden_window(self):
+        try:
+            window = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk display unavailable: {exc}')
+        window.withdraw()
+        self.addCleanup(window.destroy)
+        return window
+
     def test_settings_roundtrip_and_failed_replace(self):
         with TemporaryDirectory() as directory:
             target = Path(directory) / 'motion-camera' / 'settings.json'
@@ -74,50 +99,52 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(event, ('error', 'Could not open [hidden] for [hidden] using [hidden]'))
 
     def test_hidden_tk_start_pair_restart_and_stop(self):
-        try:
-            window = tk.Tk()
-        except tk.TclError as exc:
-            self.skipTest(f'Tk display unavailable: {exc}')
-        window.withdraw()
-        with TemporaryDirectory() as folder:
+        window = self.hidden_window()
+        with TemporaryDirectory() as folder, patch('control.Worker', FakeWorker):
             app = CameraControl(window, Path(folder) / 'settings.json')
+            self.assertEqual(app.form()['processor'], 'gpu')
+            app.inputs['source'].set(SOURCES['mjpeg'])
+            app.source_changed()
+            self.assertEqual(app.form()['source'], 'mjpeg')
+            app.show_profile('Default')
+            app.start()
+            app.tick()
+            first = app.worker
+            self.assertEqual((app.pin.get(), app.device.get()), ('012345', 'CPU (OpenCV)'))
+            first.events.put(('pin-used', ''))
+            app.tick()
+            self.assertEqual(app.pin.get(), '—')
+            self.assertEqual(str(app.restart_pin['state']), 'normal')
+            app.regenerate()
+            self.assertIs(app.worker, first)
+            app.tick()
+            self.assertIsNot(app.worker, first)
+            self.assertEqual(first.stop_started, 1)
+            app.stop()
+            app.tick()
+            self.assertEqual(app.state.get(), 'Stopped')
 
-            class FakeWorker:
-                def __init__(self, name, profile):
-                    self.name, self.profile = name, profile
-                    self.stop_started = None
-                    self.events = SimpleQueue()
-                    self.events.put(('processor', 'CPU (OpenCV)'))
-                    self.events.put(('pin', '012345'))
-
-                def poll(self):
-                    return 0 if self.stop_started is not None else None
-
-                def stop(self):
-                    self.stop_started = 1
-
-            try:
-                with patch('control.Worker', FakeWorker):
-                    self.assertEqual(app.form()['processor'], 'gpu')
-                    app.inputs['source'].set(SOURCES['mjpeg'])
-                    app.source_changed()
-                    self.assertEqual(app.form()['source'], 'mjpeg')
-                    app.show_profile('Default')
-                    app.start()
-                    app.tick()
-                    first = app.worker
-                    self.assertEqual((app.pin.get(), app.device.get()), ('012345', 'CPU (OpenCV)'))
-                    first.events.put(('pin-used', ''))
-                    app.tick()
-                    self.assertEqual(app.pin.get(), '—')
-                    self.assertEqual(str(app.restart_pin['state']), 'normal')
-                    app.regenerate()
-                    self.assertIs(app.worker, first)
-                    app.tick()
-                    self.assertIsNot(app.worker, first)
-                    self.assertEqual(first.stop_started, 1)
-                    app.stop()
-                    app.tick()
-                    self.assertEqual(app.state.get(), 'Stopped')
-            finally:
-                window.destroy()
+    def test_hidden_tk_ip_reconnect_reuses_the_worker(self):
+        window = self.hidden_window()
+        with TemporaryDirectory() as folder, patch('control.Worker', FakeWorker):
+            app = CameraControl(window, Path(folder) / 'settings.json')
+            url = 'rtsp://camera/stream'
+            app.spawn('IP camera', dict(default_profile(), source='rtsp', url=url))
+            worker = app.worker
+            connected = event_from_output('INFO Camera connected', url)
+            reconnecting = event_from_output('WARNING Camera connection lost. Reconnecting.', url)
+            for event, state in ((connected, 'Running'), (reconnecting, 'Reconnecting'), (connected, 'Running')):
+                worker.events.put(event)
+                app.tick()
+                self.assertEqual(app.state.get(), state)
+                self.assertEqual(app.camera.get(), event[1])
+                self.assertEqual(app.device.get(), 'CPU (OpenCV)')
+                self.assertIs(app.worker, worker)
+            worker.events.put(reconnecting)
+            app.tick()
+            self.assertEqual(str(app.stop_button['state']), 'normal')
+            app.stop()
+            worker.events.put(connected)
+            app.tick()
+            self.assertEqual(app.state.get(), 'Stopped')
+            self.assertIsNone(app.worker)

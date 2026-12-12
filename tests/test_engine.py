@@ -73,13 +73,12 @@ class CameraInputs(unittest.TestCase):
         self.assertEqual(command[command.index("-rtsp_transport") + 1], "tcp")
         self.assertEqual(command[command.index("-c:v") + 1], "copy")
 
-    def test_live_capture_can_write_atomic_preview(self):
-        command, live = capture_command("rtsp://192.168.1.50:8554/camera", "ffmpeg", "/tmp/preview.jpg")
+    def test_live_capture_can_replace_an_atomic_preview(self):
+        preview = Path("preview folder") / "preview.jpg"
+        command, live = capture_command("rtsp://192.168.1.50:8554/camera", "ffmpeg", preview)
         self.assertTrue(live)
-        self.assertEqual(command[-5:-3], ["-update", "1"])
-        self.assertEqual(command[-3:-1], ["-atomic_writing", "1"])
-        self.assertIn("-atomic_writing", command)
-        self.assertEqual(command[-1], "/tmp/preview.jpg")
+        self.assertIn("-y", command)
+        self.assertEqual(command[-5:], ["-update", "1", "-atomic_writing", "1", str(preview.absolute())])
 
     def test_mjpeg_motion_is_saved_as_partial_h264_when_stopped(self):
         stop = Event()

@@ -71,6 +71,21 @@ class PhoneTests(unittest.TestCase):
         finally:
             c.close()
 
+    def test_local_preview_avoids_jpeg_and_can_switch_back(self):
+        from contextlib import closing
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port)) as connection:
+            for i in range(2):
+                headers = {"Authorization": "Bearer test-key", "X-Zone": "preview",
+                           "X-Start-Us": str(i*1000000), "X-End-Us": str((i+1)*1000000)}
+                if i == 0:
+                    headers["X-Preview"] = "none"
+                data = (self.pieces/f"{i:03}.mp4").read_bytes()
+                connection.request("POST", "/camera/"+"0"*32+f"/{i}", data, headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                body = response.read()
+                self.assertEqual(body[:2], b"" if i == 0 else bytes.fromhex("ffd8"))
+
     def test_gap_and_restart_preserve_partial_event(self):
         r = self.server.receiver
         zone = (0.5,0,1,1)
