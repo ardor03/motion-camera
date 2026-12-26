@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from events import EventClock
-from recorder import record
+from recorder import record, timestamped_clip_path
 
 
 class ClockTests(unittest.TestCase):
@@ -41,6 +42,21 @@ class ClockTests(unittest.TestCase):
     def test_two_events_can_share_footage(self):
         self.assertEqual(self.play([(0, True), (.2, True), (1, False),
                                     (15.3, True), (15.5, True)]), [(0, .2), (15.3, 15.5)])
+
+
+class ClipPathTests(unittest.TestCase):
+    def test_timestamped_clip_path_groups_by_day_and_avoids_collisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timestamp = datetime(2026, 12, 26, 14, 30, 5, 123456, tzinfo=timezone.utc)
+            first = timestamped_clip_path(root, timestamp)
+            first.touch()
+            second = timestamped_clip_path(root, timestamp)
+
+            self.assertEqual(first.relative_to(root).as_posix(),
+                             "clips/2026-12-26/2026-12-26_14-30-05-123456.mp4")
+            self.assertEqual(second.relative_to(root).as_posix(),
+                             "clips/2026-12-26/2026-12-26_14-30-05-123456-1.mp4")
 
 
 def make_fixture(path, ffmpeg, duration, bursts):
@@ -90,6 +106,12 @@ class RecordingTests(unittest.TestCase):
         finally:
             db.close()
         for event in rows:
+            relative_clip = Path(event["clip"])
+            self.assertEqual(len(relative_clip.parts), 3)
+            self.assertRegex(relative_clip.parts[1], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertRegex(relative_clip.name,
+                             r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{6}(?:-\d+)?\.mp4$")
+            self.assertEqual(relative_clip.parts[1], relative_clip.name[:10])
             self.assertEqual(frames(output/event["clip"]),
                              frames(video, event["actual_start"], event["actual_end"]))
         self.assertEqual(list((output / "buffer").iterdir()), [])

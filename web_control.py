@@ -331,7 +331,7 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 <p id="pairing" {"" if status["source"] == "android" else "hidden"}>Pairing code <strong id="pin">{esc(status["pin"])}</strong></p>
 <div class="preview">{preview}</div>
 <div class="buttons"><form id="stream-action" method="post" action="{stream_action}"><button id="stream-button" class="{stream_class}">{stream_label}</button></form></div>
-<p id="notice" class="muted">{esc(status['notice'])}</p><p class="muted">Saved clips are in the configured recordings folder under <code>clips/</code>.</p>
+<p id="notice" class="muted">{esc(status['notice'])}</p><p class="muted">Saved clips are in the configured recordings folder under <code>clips/YYYY-MM-DD/</code>.</p>
 </section></div>
 <script>
 const settingsPanel=document.getElementById('settings-panel');

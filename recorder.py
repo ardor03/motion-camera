@@ -2,12 +2,14 @@
 import argparse
 import diagnostics
 import csv
+from datetime import datetime
 import json
 import logging
 import math
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
+import re
 import shutil
 import signal
 import sqlite3
@@ -31,6 +33,21 @@ class Segment:
     path: Path
     start: float
     end: float
+
+
+def timestamped_clip_path(root, now=None):
+    """Return a collision-safe, date-organized destination for a completed clip."""
+    timestamp = now or datetime.now().astimezone()
+    day = timestamp.strftime("%Y-%m-%d")
+    stem = timestamp.strftime("%Y-%m-%d_%H-%M-%S-%f")
+    directory = Path(root) / "clips" / day
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f"{stem}.mp4"
+    suffix = 1
+    while destination.exists():
+        destination = directory / f"{stem}-{suffix}.mp4"
+        suffix += 1
+    return destination
 
 
 def resolve_processor(processor):
@@ -133,40 +150,112 @@ class Archive:
 
     def save(self, event, clip_id=None):
         segments = [s for s in self.segments if s.end > event.start and s.start < event.end]
+        diagnostics.log.info(
+            "Export start: requested_start=%.6f requested_end=%.6f motion_start=%.6f "
+            "motion_end=%.6f candidate_segments=%d session=%s",
+            event.start, event.end, event.first, event.last, len(segments), self.session.name)
         if not segments:
+            diagnostics.log.error("Export failed before FFmpeg: no buffered segments overlap the event")
             raise RuntimeError("Buffered footage for an active event is missing")
         clip_id = clip_id or uuid.uuid4().hex
         if self.db.execute("SELECT 1 FROM events WHERE id=?", (clip_id,)).fetchone():
+            diagnostics.log.info("Export skipped: clip_id=%s is already indexed", clip_id)
             return
-        clip_bytes = sum(segment.path.stat().st_size for segment in segments)
-        if shutil.disk_usage(self.session).free <= clip_bytes:
+        start, end = segments[0].start, segments[-1].end
+        manifest_duration = sum(segment.end - segment.start for segment in segments)
+        gaps = [next_segment.start - segment.end
+                for segment, next_segment in zip(segments, segments[1:])]
+        positive_gaps = [gap for gap in gaps if gap > 0.001]
+        overlaps = [-gap for gap in gaps if gap < -0.001]
+        diagnostics.log.info(
+            "Export timeline: first_to_last=%.6f manifest_duration=%.6f gap_count=%d "
+            "largest_gap=%.6f overlap_count=%d largest_overlap=%.6f",
+            end-start, manifest_duration, len(positive_gaps), max(positive_gaps, default=0.0),
+            len(overlaps), max(overlaps, default=0.0))
+        clip_bytes = 0
+        for segment in segments:
+            try:
+                clip_bytes += segment.path.stat().st_size
+            except OSError as error:
+                diagnostics.log.error("Export segment stat failed: path=%s error=%s",
+                                      segment.path, error)
+                raise
+        free_bytes = shutil.disk_usage(self.session).free
+        diagnostics.log.info(
+            "Export inputs: clip_id=%s segments=%d first=%s last=%s buffered_bytes=%d "
+            "free_bytes=%d first_bounds=%.6f..%.6f last_bounds=%.6f..%.6f",
+            clip_id, len(segments), segments[0].path.name, segments[-1].path.name,
+            clip_bytes, free_bytes, segments[0].start, segments[0].end,
+            segments[-1].start, segments[-1].end)
+        if free_bytes <= clip_bytes:
+            diagnostics.log.error("Export stopped by disk check: free_bytes=%d required_bytes=%d",
+                                  free_bytes, clip_bytes)
             raise OSError("There is too little free disk space to export the event. "
                           "The buffered video is still available.")
         manifest = self.session / "concat.txt"
         # Paths originate from the fixed numeric segment template.
-        manifest.write_text("".join(f"file '{s.path.name}'\nduration {s.end-s.start:.6f}\n"
-                                    for s in segments), encoding="ascii")
+        manifest_text = "".join(f"file '{s.path.name}'\nduration {s.end-s.start:.6f}\n"
+                                 for s in segments)
+        manifest.write_text(manifest_text, encoding="ascii")
+        diagnostics.log.info("Export manifest written: path=%s bytes=%d", manifest,
+                             len(manifest_text.encode("ascii")))
         temp = self.session / f"{clip_id}.mp4"
-        subprocess.run([self.ffmpeg, "-y", "-nostdin", "-loglevel", "error", "-f", "concat",
-                        "-safe", "1", "-i", manifest.name, "-map", "0:v:0", "-c", "copy",
-                        "-movflags", "+faststart", temp.name], cwd=self.session, check=True)
+        ffmpeg_command = [self.ffmpeg, "-y", "-nostdin", "-loglevel", "error", "-f", "concat",
+                          "-safe", "1", "-i", manifest.name, "-map", "0:v:0", "-c", "copy",
+                          "-movflags", "+faststart", temp.name]
+        diagnostics.log.info("Export FFmpeg start: output=%s segment_count=%d", temp,
+                             len(segments))
+        try:
+            subprocess.run(ffmpeg_command, cwd=self.session, check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as error:
+            details = (error.stderr or "").strip().replace("\n", " | ")[-2000:]
+            diagnostics.log.error("Export FFmpeg failed: returncode=%s output_exists=%s "
+                                  "output_bytes=%s stderr=%s", error.returncode, temp.exists(),
+                                  temp.stat().st_size if temp.exists() else 0, details)
+            raise
+        diagnostics.log.info("Export FFmpeg complete: output=%s output_bytes=%d", temp,
+                             temp.stat().st_size if temp.exists() else 0)
         with av.open(str(temp)) as media:
+            diagnostics.log.info("Export media opened: path=%s video_streams=%d", temp,
+                                 len(media.streams.video))
+            if not media.streams.video:
+                diagnostics.log.error("Export media validation failed: no video stream")
+                raise ValueError("Exported clip has no readable video or duration")
             stream = media.streams.video[0]
-            if stream.duration is None or next(media.decode(stream), None) is None:
+            first_frame = next(media.decode(stream), None)
+            diagnostics.log.info(
+                "Export media metadata: codec=%s size=%sx%s duration_ticks=%s time_base=%s "
+                "frames=%s first_frame=%s",
+                stream.codec_context.name, stream.width, stream.height, stream.duration,
+                stream.time_base, stream.frames, first_frame is not None)
+            if stream.duration is None or first_frame is None:
+                diagnostics.log.error("Export media validation failed: duration=%s first_frame=%s",
+                                      stream.duration, first_frame is not None)
                 raise ValueError("Exported clip has no readable video or duration")
             duration = float(stream.duration * stream.time_base)
-        start, end = segments[0].start, segments[-1].end
-        if abs(duration - (end-start)) > 0.10:
+        difference = duration - (end-start)
+        if abs(difference) > 0.10:
+            diagnostics.log.error(
+                "Export timing mismatch: encoded_duration=%.6f expected_duration=%.6f "
+                "difference=%.6f manifest_duration=%.6f segment_start=%.6f "
+                "segment_end=%.6f segments=%d",
+                duration, end-start, difference, manifest_duration, start, end, len(segments))
             raise ValueError("Exported duration disagrees with the buffered timeline")
+        diagnostics.log.info("Export duration validated: encoded=%.6f expected=%.6f difference=%.6f",
+                             duration, end-start, difference)
         complete = start <= event.start + 1e-6 and end >= event.end - 1e-6
-        final = self.root / "clips" / temp.name
+        final = timestamped_clip_path(self.root)
         os.replace(temp, final)
+        diagnostics.log.info("Export file moved: source=%s destination=%s bytes=%d", temp, final,
+                             final.stat().st_size)
         with self.db:
             self.db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
                 clip_id, self.session.name, json.dumps(self.zone), event.first, event.last,
-                event.start, event.end, start, end, int(complete), "clips/" + final.name))
-        logging.info("Saved %s (%.2f to %.2f s, %s)", final.name, start, end,
-                     "complete" if complete else "partial")
+                event.start, event.end, start, end, int(complete),
+                final.relative_to(self.root).as_posix()))
+        diagnostics.log.info("Export database commit complete: clip=%s bounds=%.2f..%.2f %s",
+                             final.name, start, end, "complete" if complete else "partial")
 
     def expire(self, newest, clock):
         cutoff = clock.history_cutoff(newest)
@@ -175,7 +264,113 @@ class Archive:
             self.segments.popleft()
 
 
-def capture_command(source, ffmpeg, preview_file=None):
+def nvenc_available(ffmpeg):
+    """Return whether this FFmpeg can initialize NVIDIA's H.264 encoder."""
+    # Some NVENC builds reject dimensions below 145x145; use a safe probe size.
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+               "-i", "color=c=black:s=256x256:r=1", "-frames:v", "1", "-an",
+               "-c:v", "h264_nvenc", "-f", "null", "-"]
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        diagnostics.log.warning("NVENC probe failed before starting capture: %s", error)
+        return False
+    if result.returncode == 0:
+        diagnostics.log.info("NVENC probe succeeded: h264_nvenc is available")
+        return True
+    detail = (result.stderr or "").strip().replace("\n", " | ")[-1000:]
+    diagnostics.log.warning("NVENC probe failed: returncode=%s detail=%s",
+                            result.returncode, detail or "no FFmpeg diagnostic")
+    return False
+
+
+def cuda_decode_available(ffmpeg):
+    """Return whether this FFmpeg exposes a usable CUDA H.264 decode path."""
+    decoder_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-decoders"]
+    filter_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-filters"]
+    try:
+        decoders = subprocess.run(decoder_command, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, timeout=8, check=False)
+        filters = subprocess.run(filter_command, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        diagnostics.log.warning("CUDA decode probe failed before capture: %s", error)
+        return False
+    if decoders.returncode or filters.returncode:
+        diagnostics.log.warning("CUDA decode probe could not inspect FFmpeg capabilities: "
+                                "decoders_status=%s filters_status=%s",
+                                decoders.returncode, filters.returncode)
+        return False
+    if "h264_cuvid" not in (decoders.stdout or ""):
+        diagnostics.log.warning("CUDA decode unavailable: FFmpeg has no h264_cuvid decoder")
+        return False
+    if "scale_cuda" not in (filters.stdout or "") or "hwdownload" not in (filters.stdout or ""):
+        diagnostics.log.warning("CUDA decode unavailable: FFmpeg lacks scale_cuda or hwdownload")
+        return False
+    probe_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                     "-i", "color=c=black:s=256x256:r=1", "-frames:v", "1",
+                     "-vf", "hwupload_cuda,scale_cuda=256:256", "-f", "null", "-"]
+    try:
+        probe = subprocess.run(probe_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        diagnostics.log.warning("CUDA filter probe failed before capture: %s", error)
+        return False
+    if probe.returncode:
+        detail = (probe.stderr or "").strip().replace("\n", " | ")[-1000:]
+        diagnostics.log.warning("CUDA filter probe failed: returncode=%s detail=%s",
+                                probe.returncode, detail or "no FFmpeg diagnostic")
+        return False
+    diagnostics.log.info("CUDA decode path available: decoder=h264_cuvid filters=scale_cuda")
+    return True
+
+
+def is_cuda_decode_error(error):
+    details = str(error).lower()
+    return any(marker in details for marker in ("cuda", "cuvid", "hwaccel", "scale_cuda", "nvdec"))
+
+
+def capture_encoder(source, ffmpeg, processor):
+    """Choose a live-stream normalizer without making NVENC mandatory."""
+    source_text = os.fspath(source)
+    scheme = source_text.partition("://")[0].lower() if "://" in source_text else ""
+    if scheme not in ("rtsp", "rtsps", "http", "https"):
+        return "copy"
+    if processor != "gpu":
+        diagnostics.log.info("Capture encoder selected: libx264 (processor=%s)", processor)
+        return "libx264"
+    if nvenc_available(ffmpeg):
+        diagnostics.log.info("Capture encoder selected: h264_nvenc (GPU normalization enabled)")
+        return "h264_nvenc"
+    diagnostics.log.warning("Capture encoder selected: libx264 (NVENC unavailable; CPU fallback)")
+    return "libx264"
+
+
+def normalized_encoding(encoder, fps, cuda_frames=False):
+    if encoder == "h264_nvenc":
+        scale = "scale_cuda=trunc(iw/2)*2:trunc(ih/2)*2" if cuda_frames else \
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        pixel_format = [] if cuda_frames else ["-pix_fmt", "yuv420p"]
+        command = ["-vf", scale, "-r", str(fps),
+                   "-fps_mode", "cfr", "-c:v", "h264_nvenc", "-preset", "p4",
+                   "-tune", "ll", *pixel_format, "-zerolatency", "1",
+                "-g", str(fps), "-keyint_min", str(fps), "-bf", "0",
+                "-no-scenecut", "1", "-force_key_frames", "expr:gte(t,n_forced*1)",
+                "-forced-idr", "1"]
+        return command
+    if encoder == "libx264":
+        return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-r", str(fps),
+                "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "veryfast",
+                "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", str(fps),
+                "-keyint_min", str(fps), "-sc_threshold", "0", "-bf", "0",
+                "-force_key_frames", "expr:gte(t,n_forced*1)"]
+    if encoder == "copy":
+        return ["-c:v", "copy"]
+    raise ValueError(f"Unsupported capture encoder: {encoder}")
+
+
+def capture_command(source, ffmpeg, preview_file=None, encoder=None, cuda_decode=False):
     source = os.fspath(source)
     scheme = source.partition("://")[0].lower() if "://" in source else ""
     if scheme:
@@ -187,25 +382,33 @@ def capture_command(source, ffmpeg, preview_file=None):
             valid_address = False
         if scheme not in ("rtsp", "rtsps", "http", "https") or not valid_address:
             raise ValueError("Enter a valid RTSP or HTTP(S) camera URL.")
+    if encoder is None:
+        encoder = "libx264" if scheme in ("http", "https") else "copy"
     transport = []
+    decode = []
     encoding = ["-c:v", "copy"]
     if scheme in ("rtsp", "rtsps"):
         transport = ["-rtsp_transport", "tcp", "-timeout", "5000000"]
+        if cuda_decode:
+            decode = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                      "-c:v", "h264_cuvid"]
+        if encoder != "copy":
+            encoding = normalized_encoding(encoder, 30, cuda_decode)
     elif scheme in ("http", "https"):
         transport = ["-rw_timeout", "5000000", "-use_wallclock_as_timestamps", "1",
                      "-analyzeduration", "1000000", "-probesize", "32768"]
-        encoding = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-r", "15",
-                    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                    "-pix_fmt", "yuv420p", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0",
-                    "-bf", "0"]
+        encoding = normalized_encoding(encoder, 15)
     else:
         source = str(Path(source).resolve(strict=True))
-    command = [ffmpeg, "-hide_banner", "-loglevel", "error", *transport, "-i", source,
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", *transport, *decode, "-i", source,
                "-map", "0:v:0", *encoding, "-f", "segment", "-segment_time", "1",
                "-segment_list", "pipe:1", "-segment_list_type", "csv", "-reset_timestamps", "1",
                "seg-%09d.mp4"]
     if preview_file is not None and scheme:
-        command += ["-y", "-map", "0:v:0", "-vf", "fps=5,scale=640:360:force_original_aspect_ratio=decrease",
+        preview_filter = ("scale_cuda=640:360:force_original_aspect_ratio=decrease,"
+                          "hwdownload,format=nv12,fps=5" if cuda_decode else
+                          "fps=5,scale=640:360:force_original_aspect_ratio=decrease")
+        command += ["-y", "-map", "0:v:0", "-vf", preview_filter,
                     "-q:v", "5", "-f", "image2", "-update", "1", "-atomic_writing", "1",
                     str(Path(preview_file).absolute())]
     return command, bool(scheme)
@@ -239,6 +442,17 @@ def stop_capture(proc):
         pass
 
 
+def safe_ffmpeg_details(details):
+    details = re.sub(r"(?i)\b(?:rtsps?|https?)://[^\s'\"<>]+",
+                     "<camera-url-redacted>", details or "")
+    return details.strip().replace("\n", " | ")[-2000:]
+
+
+def capture_stderr_rows(pipe, rows):
+    for line in pipe:
+        rows.append(line)
+
+
 class CameraInterrupted(RuntimeError):
     def __init__(self, error, connected):
         super().__init__(str(error))
@@ -253,7 +467,15 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
     processor = resolve_processor(processor)
     logging.info("Processor: %s", processor_description(processor))
     diagnostics.log.info("Motion processor=%s reserve_mib=%s", processor, reserve_mb)
-    command, live = capture_command(source, ffmpeg, preview_file)
+    encoder = capture_encoder(source, ffmpeg, processor)
+    source_text = os.fspath(source)
+    scheme = source_text.partition("://")[0].lower() if "://" in source_text else ""
+    cuda_decode = (encoder == "h264_nvenc" and scheme in ("rtsp", "rtsps") and
+                   cuda_decode_available(ffmpeg))
+    diagnostics.log.info("Capture configuration: live=%s encoder=%s decode=%s",
+                         "://" in source_text, encoder,
+                         "cuda/h264_cuvid" if cuda_decode else "cpu")
+    command, live = capture_command(source, ffmpeg, preview_file, encoder, cuda_decode)
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=True)
     cleanup_abandoned_buffers(root / "buffer")
@@ -261,11 +483,18 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
     delay = 1
     while not (stop_requested and stop_requested()):
         try:
-            record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb, stop_requested)
+            record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb,
+                           stop_requested, encoder, cuda_decode)
             return
         except CameraInterrupted as interruption:
             if stop_requested and stop_requested():
                 return
+            if cuda_decode and not interruption.connected and is_cuda_decode_error(interruption.error):
+                diagnostics.log.warning("CUDA H.264 decode failed during startup; "
+                                        "retrying with CPU decode and GPU encoding")
+                cuda_decode = False
+                command, live = capture_command(source, ffmpeg, preview_file, encoder, cuda_decode)
+                continue
             if interruption.connected:
                 has_connected = True
                 delay = 1
@@ -282,17 +511,23 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
             delay = min(delay * 2, 10)
 
 
-def record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb, stop_requested):
+def record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb,
+                   stop_requested, encoder="copy", cuda_decode=False):
     reserve = reserve_mb * 1024 ** 2
     if shutil.disk_usage(root).free <= reserve:
         raise OSError(f"Free disk space is below the {reserve_mb} MiB reserve.")
     detector, clock = Detector(zone, min_area, processor), EventClock()
     session = root / "buffer" / uuid.uuid4().hex
     session.mkdir(parents=True)
+    diagnostics.log.info("Capture session started: session=%s live=%s encoder=%s decode=%s",
+                         session.name, live, encoder,
+                         "cuda/h264_cuvid" if cuda_decode else "cpu")
     capture_state = CaptureState(session)
     (root / "clips").mkdir(exist_ok=True)
     db = sqlite3.connect(root / "events.sqlite3", timeout=15)
     proc = None
+    stderr_rows = deque(maxlen=32)
+    stderr_reader = None
     reader = None
     cancelled = Event()
     previous_end = None
@@ -305,13 +540,19 @@ def record_session(command, live, root, zone, min_area, ffmpeg, processor, reser
         archive = Archive(root, session, ffmpeg, zone, db)
         isolation = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
                      else {"start_new_session": True})
-        # FFmpeg can print URL usernames, passwords, and query tokens in errors.
         proc = subprocess.Popen(command, cwd=session, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL if live else None, text=True, **isolation)
+                                stderr=subprocess.PIPE if live else None, text=True, **isolation)
+        diagnostics.log.info("Capture FFmpeg started: pid=%s encoder=%s decode=%s live=%s",
+                             proc.pid, encoder,
+                             "cuda/h264_cuvid" if cuda_decode else "cpu", live)
         capture_state.started(proc.pid)
         rows = Queue(maxsize=8)
         reader = Thread(target=capture_rows, args=(proc.stdout, rows, cancelled), daemon=True)
         reader.start()
+        if live:
+            stderr_reader = Thread(target=capture_stderr_rows,
+                                    args=(proc.stderr, stderr_rows), daemon=True)
+            stderr_reader.start()
         last_segment_at = time.monotonic()
         while True:
             if stopping is None:
@@ -360,15 +601,26 @@ def record_session(command, live, root, zone, min_area, ffmpeg, processor, reser
         if clock.active:
             archive.save(clock.active)
         status = proc.wait()
-        diagnostics.log.info("FFmpeg exit=%s connected=%s stalled=%s low_disk=%s last_segment_end=%s",
-                             status, connected, timed_out, low_disk, previous_end)
+        if stderr_reader is not None:
+            stderr_reader.join(timeout=1)
+        ffmpeg_details = safe_ffmpeg_details("".join(stderr_rows))
+        diagnostics.log.info(
+            "FFmpeg exit=%s encoder=%s connected=%s stalled=%s low_disk=%s "
+            "last_segment_end=%s",
+            status, encoder, connected, timed_out, low_disk, previous_end)
+        if status:
+            diagnostics.log.error("Capture FFmpeg exited with a non-zero status: status=%s "
+                                  "encoder=%s segments=%d last_segment_end=%s stderr=%s",
+                                  status, encoder, len(archive.segments), previous_end,
+                                  ffmpeg_details or "no FFmpeg diagnostic")
         if low_disk:
             capture_error = OSError(f"Recording stopped because free disk space reached the {reserve_mb} MiB reserve.")
         elif capture_error is None and (stopping is None or timed_out):
             if previous_end is None:
                 if live:
+                    detail = f" FFmpeg: {ffmpeg_details}" if ffmpeg_details else ""
                     capture_error = RuntimeError("Camera sent no readable frames. "
-                                                 "Check the URL, network, and camera format.")
+                                                 "Check the URL, network, and camera format." + detail)
                 else:
                     capture_error = RuntimeError("The video file contains no readable frames.")
             elif live:
@@ -388,6 +640,10 @@ def record_session(command, live, root, zone, min_area, ffmpeg, processor, reser
             except OSError:
                 pass
             proc.stdout.close()
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=1)
+            if proc.stderr is not None:
+                proc.stderr.close()
         db.close()
     if live or capture_error is None:
         shutil.rmtree(session)
