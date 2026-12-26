@@ -60,6 +60,8 @@ class PhoneTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         start, end, complete, clip = rows[0]
         self.assertEqual((start, end, complete), (6, 38, 1))
+        self.assertRegex(clip,
+                         r"^clips/\d{4}-\d{2}-\d{2}/\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{6}(?:-\d+)?\.mp4$")
         self.assertEqual(frames(self.storage/clip), frames(self.source, start, end))
         self.assertFalse(list((self.storage/"phone-buffer").iterdir()))
 

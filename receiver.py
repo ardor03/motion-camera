@@ -524,13 +524,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             preview = self.server.receiver.snapshot()["preview"]
             return self.reply(200, preview or b"", "image/jpeg" if preview else "text/plain")
-        clip = re.fullmatch(r"/clips/([a-f0-9]{32}\.mp4)", path)
+        clip = re.fullmatch(r"/clips/(.+\.mp4)", path)
         if clip:
             if not self.require_session():
                 return
             root = (self.server.receiver.root / "clips").resolve()
             target = (root / clip.group(1)).resolve()
-            if target.parent != root or not target.is_file():
+            try:
+                target.relative_to(root)
+            except ValueError:
+                return self.reply(404)
+            if not target.is_file():
                 return self.reply(404)
             try:
                 with target.open("rb") as video:

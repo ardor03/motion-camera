@@ -39,7 +39,7 @@ Under **Camera setup**, use the default profile or enter a **New profile name** 
 
 ### 3. Verify recording, stop, and restart
 
-Allow at least 15 seconds for history to fill, move in the selected area, then leave it quiet for at least 15 seconds plus a few seconds for export. Open the newest MP4 in the **clips** subfolder of the chosen recording folder. Click **Stop** before closing the control panel so it can finalize any open clip.
+Allow at least 15 seconds for history to fill, move in the selected area, then leave it quiet for at least 15 seconds plus a few seconds for export. Open the newest MP4 in the date-named folder under the **clips** subfolder of the chosen recording folder. Clips use local timestamps in their filenames. Click **Stop** before closing the control panel so it can finalize any open clip.
 
 On later runs, use these commands from the repository directory.
 
@@ -66,7 +66,7 @@ For a sudden Linux process exit, compare the time in the supervisor log with `jo
 
 One profile runs at a time. The browser control panel defaults to `~/Videos/Motion Camera` and stores profiles, including any camera URL credentials, in `~/.config/motion-camera/settings.json` or the configured XDG directory. Linux restricts this file to the current user. For an IP camera, enter the four fractional zone coordinates; **Full frame** is `0, 0, 1, 1`.
 
-The desktop defaults to **GPU required**. Check that `clinfo -l` lists a GPU and install the GPU vendor's OpenCL driver if needed. This mode stops with an error if the kernels cannot initialize. **Auto** tries the GPU first and reports CPU fallback. **CPU only** runs the OpenCV detector. The GPU handles downsampling, the motion model, zone evaluation, noise filtering and motion decisions. Video decoding, MP4 handling, JPEG previews and MJPEG transcoding can still use the CPU. The GPU detector counts filtered moving pixels across the zone. OpenCV uses the largest moving contour. Check sensitivity when changing processors.
+The desktop defaults to **GPU required**. Check that `clinfo -l` lists a GPU and install the GPU vendor's OpenCL driver if needed. This mode stops with an error if the kernels cannot initialize. **Auto** tries the GPU first and reports CPU fallback. **CPU only** runs the OpenCV detector. The GPU handles downsampling, the motion model, zone evaluation, noise filtering and motion decisions. For live RTSP or MJPEG sources, the recorder also normalizes video to timestamped, constant-rate H.264: GPU mode prefers NVIDIA `h264_nvenc` when FFmpeg can initialize it, and automatically logs and falls back to `libx264` if NVENC is unavailable. H.264 RTSP capture also prefers NVIDIA `h264_cuvid` decoding and `scale_cuda`, with a CPU-decoding fallback when the CUDA path is unavailable. MP4 handling and JPEG preview encoding can still use the CPU. The GPU detector counts filtered moving pixels across the zone. OpenCV uses the largest moving contour. Check sensitivity when changing processors.
 
 ## Choose a connection
 
@@ -84,7 +84,7 @@ For the native app, start the receiver first. From `hostname -I`, choose the add
 2. Open **Motion Camera**. Enter the Linux IP and port, for example `192.168.1.50:8766`, and the six-digit code shown on Linux. Tap **Connect camera** and grant camera permission. Each code works once for ten minutes. Restart the receiver for a fresh code. The phone remembers the credential for reconnection. Keep `.pairing-key` private in the recording folder.
 3. Wait for **Preview**. The app displays a local Camera2 feed on devices that can capture and preview together. The receiver's periodic JPEG is a fallback. Adjust contrast, focus, night mode and grayscale where the phone supports them. Mount the phone so the saved view has the orientation you want.
 4. Drag across the preview and tap **Apply & monitor**. To watch the entire image, tap **Full frame** and then **Apply & monitor**. The status shows when the receiver acknowledges the selection. The app starts in preview mode on each new connection.
-5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in the `clips/` subfolder of your chosen recording folder. **Disconnect camera** and the notification's **Stop** action finish the session.
+5. Wait until the history buffer has filled. Move inside the zone, then leave it quiet for at least 15 seconds plus a segment or two for export. Open the newest MP4 in the date-named folder under the `clips/` subfolder of your chosen recording folder. **Disconnect camera** and the notification's **Stop** action finish the session.
 
 ![Browser control panel showing Running, Recording event and the active NVIDIA GPU](docs/screenshots/camera-recording.png)
 

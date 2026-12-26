@@ -76,6 +76,20 @@ class ReceiverUiTests(unittest.TestCase):
         self.assertEqual(self.server.receiver.reserve_mb, 512)
         self.assertEqual(json.loads((self.root / "settings.json").read_text())["processing"], "cpu")
 
+    def test_date_folder_clip_is_served(self):
+        relative = Path("clips/2026-12-26/2026-12-26_14-30-05-123456.mp4")
+        target = self.root / relative
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"test clip")
+
+        status, headers, _ = self.request("POST", "/login", {"key": "test-key"})
+        self.assertEqual(status, 303)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        status, headers, body = self.request("GET", "/" + relative.as_posix(), cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "video/mp4")
+        self.assertEqual(body, b"test clip")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from recorder import capture_command, processor_description, record, resolve_processor
+from recorder import (capture_command, capture_encoder, processor_description, record,
+                      cuda_decode_available, nvenc_available, resolve_processor,
+                      safe_ffmpeg_details)
 
 
 class ProcessorTests(unittest.TestCase):
@@ -72,6 +74,62 @@ class CameraInputs(unittest.TestCase):
         self.assertTrue(live)
         self.assertEqual(command[command.index("-rtsp_transport") + 1], "tcp")
         self.assertEqual(command[command.index("-c:v") + 1], "copy")
+
+    def test_rtsp_nvenc_normalizer_uses_constant_rate_h264(self):
+        command, live = capture_command("rtsp://192.168.1.50:8554/camera", "ffmpeg",
+                                        encoder="h264_nvenc")
+        self.assertTrue(live)
+        self.assertEqual(command[command.index("-c:v") + 1], "h264_nvenc")
+        self.assertEqual(command[command.index("-fps_mode") + 1], "cfr")
+        self.assertEqual(command[command.index("-r") + 1], "30")
+        self.assertEqual(command[command.index("-bf") + 1], "0")
+        self.assertIn("-force_key_frames", command)
+
+    def test_gpu_capture_encoder_falls_back_when_nvenc_is_unavailable(self):
+        with patch("recorder.nvenc_available", return_value=True):
+            self.assertEqual(capture_encoder("rtsp://camera/stream", "ffmpeg", "gpu"),
+                             "h264_nvenc")
+        with patch("recorder.nvenc_available", return_value=False):
+            self.assertEqual(capture_encoder("rtsp://camera/stream", "ffmpeg", "gpu"),
+                             "libx264")
+        self.assertEqual(capture_encoder(ROOT / "examples" / "zone-demo.mp4", "ffmpeg", "gpu"),
+                         "copy")
+
+    def test_ffmpeg_diagnostic_redacts_camera_url(self):
+        details = safe_ffmpeg_details(
+            "[rtsp @ 0x1] failed to open rtsp://user:password@camera/live?token=secret\n"
+            "Connection refused")
+        self.assertNotIn("password", details)
+        self.assertNotIn("secret", details)
+        self.assertIn("<camera-url-redacted>", details)
+
+    def test_nvenc_probe_uses_supported_frame_dimensions(self):
+        with patch("recorder.subprocess.run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stderr = "probe failed"
+            self.assertFalse(nvenc_available("ffmpeg"))
+        self.assertTrue(any("s=256x256" in argument for argument in run.call_args.args[0]))
+
+    def test_cuda_decode_probe_requires_h264_cuvid_and_cuda_filters(self):
+        results = [
+            type("Result", (), {"returncode": 0, "stdout": "h264_cuvid", "stderr": ""})(),
+            type("Result", (), {"returncode": 0, "stdout": "scale_cuda hwdownload", "stderr": ""})(),
+            type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+        ]
+        with patch("recorder.subprocess.run", side_effect=results) as run:
+            self.assertTrue(cuda_decode_available("ffmpeg"))
+        self.assertIn("hwupload_cuda,scale_cuda=256:256", run.call_args.args[0])
+
+    def test_rtsp_cuda_decode_uses_nvdec_and_gpu_scaling(self):
+        preview = Path("preview folder") / "preview.jpg"
+        command, live = capture_command("rtsp://192.168.1.50:8554/camera", "ffmpeg", preview,
+                                        encoder="h264_nvenc", cuda_decode=True)
+        self.assertTrue(live)
+        self.assertEqual(command[command.index("-hwaccel") + 1], "cuda")
+        self.assertEqual(command[command.index("-c:v") + 1], "h264_cuvid")
+        self.assertIn("scale_cuda=trunc(iw/2)*2:trunc(ih/2)*2", command)
+        self.assertIn("scale_cuda=640:360:force_original_aspect_ratio=decrease,"
+                      "hwdownload,format=nv12,fps=5", command)
 
     def test_live_capture_can_replace_an_atomic_preview(self):
         preview = Path("preview folder") / "preview.jpg"
