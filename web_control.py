@@ -269,9 +269,16 @@ def dashboard(manager):
         f'<option value="{esc(name)}"{" selected" if name == selected else ""}>{esc(name)}</option>'
         for name in profiles)
     zone = dict(zip(ZONE_FIELDS, profile['zone']))
-    preview = ('<img id="preview" src="/preview.mjpg" alt="Live camera preview">'
+    preview = ('<div id="preview-frame" class="preview-frame">'
+               '<img id="preview" src="/preview.mjpg" alt="Live camera preview">'
+               '<div id="zone-selection" class="zone-selection" aria-hidden="true"></div></div>'
                if status['source'] != 'android' else
                '<div class="muted">The phone receiver has its own browser preview.</div>')
+    zone_hint = ('Drag on the live image to choose the monitored area. The four values below '
+                 'will update automatically.' if status['source'] != 'android' else
+                 'Select the monitored area in the Motion Camera phone app after pairing.')
+    zone_button = ('<button type="button" class="secondary" id="full-frame">Full frame</button>'
+                   if status['source'] != 'android' else '')
     notice = f'<div class="notice">{esc(status["notice"])}</div>' if status['notice'] else ''
     return f'''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -295,7 +302,11 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 .error {{ color:var(--bad); }} .stats {{ display:grid; grid-template-columns:repeat(3,1fr); gap:9px; margin-bottom:14px; }}
 .stat {{ background:#11191d; border-radius:9px; padding:12px; }} .stat strong {{ display:block; margin-top:5px; }}
 .preview {{ min-height:360px; display:grid; place-items:center; background:#0b1012; border-radius:10px; overflow:hidden; }}
-.preview img {{ display:block; width:100%; height:auto; }}
+.preview-frame {{ position:relative; width:100%; line-height:0; cursor:crosshair; touch-action:none; }}
+.preview-frame img {{ display:block; width:100%; height:auto; user-select:none; pointer-events:none; }}
+.zone-selection {{ position:absolute; border:2px solid #70d6b2; background:#70d6b233; pointer-events:none; }}
+.zone-tools {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px; }}
+.zone-tools .muted {{ font-size:13px; }}
 @media(max-width:800px) {{ .grid {{ grid-template-columns:1fr; }} .preview {{ min-height:220px; }} }}
 </style></head><body><main>
 <h1>Motion Camera</h1><p>Browser control panel — recording and live preview use the same FFmpeg capture.</p>
@@ -318,6 +329,7 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 <div class="two"><div><label>Receiver bind address</label><input name="bind" value="{esc(profile['bind'])}"></div>
 <div><label>Receiver port</label><input name="port" value="{esc(profile['port'])}"></div></div>
 <label>Processor</label><select name="processor">{processor_options}</select>
+<div class="zone-tools"><span class="muted">{zone_hint}</span>{zone_button}</div>
 <div class="two"><div><label>Zone left / top</label><input name="zone_left" value="{esc(zone['left'])}"><input name="zone_top" value="{esc(zone['top'])}"></div>
 <div><label>Zone right / bottom</label><input name="zone_right" value="{esc(zone['right'])}"><input name="zone_bottom" value="{esc(zone['bottom'])}"></div></div>
 <div class="buttons"><button>Save settings</button></div></form>
@@ -346,6 +358,72 @@ let settingsHidden=false;
 try {{ settingsHidden=localStorage.getItem('motion-camera-settings-hidden')==='1'; }} catch (_) {{}}
 setSettingsHidden(settingsHidden);
 settingsToggle.addEventListener('click', () => setSettingsHidden(!settingsPanel.hidden));
+const zoneImage=document.getElementById('preview');
+const zoneFrame=document.getElementById('preview-frame');
+const zoneSelection=document.getElementById('zone-selection');
+const zoneFields=['zone_left','zone_top','zone_right','zone_bottom'].map(name => document.querySelector('input[name="' + name + '"]'));
+let dragStart=null;
+let dragZone=null;
+function clamp(value) {{ return Math.max(0, Math.min(1, value)); }}
+function readZone() {{
+    const values=zoneFields.map(field => Number(field.value));
+    return values.every(Number.isFinite) ? values : [0, 0, 1, 1];
+}}
+function orderedZone(first, second) {{
+    return [Math.min(first[0], second[0]), Math.min(first[1], second[1]),
+            Math.max(first[0], second[0]), Math.max(first[1], second[1])];
+}}
+function drawZone(values) {{
+    if (!zoneImage || !zoneFrame || !zoneSelection) return;
+    const image=zoneImage.getBoundingClientRect();
+    const frame=zoneFrame.getBoundingClientRect();
+    if (!image.width || !image.height) return;
+    zoneSelection.style.left=(image.left-frame.left + values[0]*image.width) + 'px';
+    zoneSelection.style.top=(image.top-frame.top + values[1]*image.height) + 'px';
+    zoneSelection.style.width=((values[2]-values[0])*image.width) + 'px';
+    zoneSelection.style.height=((values[3]-values[1])*image.height) + 'px';
+}}
+function updateZoneFields(values) {{
+    zoneFields.forEach((field, index) => field.value=values[index].toFixed(4));
+    drawZone(values);
+}}
+function imagePoint(event) {{
+    const image=zoneImage.getBoundingClientRect();
+    return [clamp((event.clientX-image.left)/image.width), clamp((event.clientY-image.top)/image.height)];
+}}
+if (zoneFrame && zoneImage) {{
+    zoneFrame.addEventListener('pointerdown', event => {{
+        if (event.button !== 0 || !zoneImage.getBoundingClientRect().width) return;
+        event.preventDefault();
+        dragStart=imagePoint(event);
+        dragZone=[dragStart[0], dragStart[1], dragStart[0], dragStart[1]];
+        zoneFrame.setPointerCapture(event.pointerId);
+        drawZone(dragZone);
+    }});
+    zoneFrame.addEventListener('pointermove', event => {{
+        if (!dragStart) return;
+        event.preventDefault();
+        dragZone=orderedZone(dragStart, imagePoint(event));
+        drawZone(dragZone);
+    }});
+    const finishZone=event => {{
+        if (!dragStart) return;
+        dragZone=orderedZone(dragStart, imagePoint(event));
+        if (dragZone[2]-dragZone[0] >= .005 && dragZone[3]-dragZone[1] >= .005) updateZoneFields(dragZone);
+        dragStart=null;
+        dragZone=null;
+        if (zoneFrame.hasPointerCapture(event.pointerId)) zoneFrame.releasePointerCapture(event.pointerId);
+        drawZone(readZone());
+    }};
+    zoneFrame.addEventListener('pointerup', finishZone);
+    zoneFrame.addEventListener('pointercancel', finishZone);
+    zoneImage.addEventListener('load', () => drawZone(readZone()));
+    window.addEventListener('resize', () => drawZone(readZone()));
+    zoneFields.forEach(field => field.addEventListener('input', () => drawZone(readZone())));
+    drawZone(readZone());
+    const fullFrame=document.getElementById('full-frame');
+    if (fullFrame) fullFrame.addEventListener('click', () => updateZoneFields([0, 0, 1, 1]));
+}}
 setInterval(async () => {{ try {{ const s=await fetch('/api/status').then(r=>r.json());
 document.getElementById('pin').textContent=s.pin; document.getElementById('state').textContent=s.state; document.getElementById('camera').textContent=s.camera;
 document.getElementById('device').textContent=s.device; document.getElementById('notice').textContent=s.notice || '';
