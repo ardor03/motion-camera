@@ -7,10 +7,35 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from web_control import ControlManager, Handler, Server
+from web_control import ControlManager, Handler, Server, dashboard
 
 
 class PreviewTests(unittest.TestCase):
+    def dashboard_html(self, source):
+        manager = Mock(lock=threading.RLock())
+        manager.selected = 'Default'
+        manager.profiles = {'Default': {
+            'source': source, 'url': '', 'username': '', 'password': '', 'output': 'recordings',
+            'bind': '0.0.0.0', 'port': '8766', 'zone': ('0', '0', '1', '1'),
+            'min_area': '45', 'reserve_mb': '256', 'retention_days': '7', 'processor': 'auto'}}
+        manager.status.return_value = {
+            'source': source, 'running': False, 'state': 'Stopped', 'device': '—',
+            'camera': '—', 'pin': '—', 'notice': '', 'preview': False, 'preview_file': ''}
+        return dashboard(manager).decode('utf-8')
+
+    def test_ip_dashboard_has_drag_zone_selector(self):
+        page = self.dashboard_html('mjpeg')
+        self.assertIn('id="preview-frame"', page)
+        self.assertIn('id="zone-selection"', page)
+        self.assertIn('Drag on the live image', page)
+        self.assertIn('pointerdown', page)
+        self.assertIn('id="full-frame"', page)
+
+    def test_android_dashboard_keeps_phone_zone_selection(self):
+        page = self.dashboard_html('android')
+        self.assertNotIn('id="preview-frame"', page)
+        self.assertIn('Select the monitored area in the Motion Camera phone app', page)
+
     def test_closed_browser_releases_stream_while_camera_offline(self):
         finished = threading.Event()
 
