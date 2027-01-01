@@ -26,6 +26,7 @@ import cv2
 from capture_state import CaptureState, cleanup_abandoned_buffers
 from events import EventClock
 from gpu import OpenCLMotion, runtime as gpu_runtime
+from retention import cleanup_old_clips
 
 
 @dataclass
@@ -461,9 +462,11 @@ class CameraInterrupted(RuntimeError):
 
 
 def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=256, *,
-           stop_requested=None, preview_file=None):
+           retention_days=7, stop_requested=None, preview_file=None):
     if reserve_mb < 0:
         raise ValueError("The free disk reserve must be zero or greater.")
+    if type(retention_days) is not int or retention_days < 0:
+        raise ValueError("Retention days must be a non-negative integer.")
     processor = resolve_processor(processor)
     logging.info("Processor: %s", processor_description(processor))
     diagnostics.log.info("Motion processor=%s reserve_mib=%s", processor, reserve_mb)
@@ -484,7 +487,7 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
     while not (stop_requested and stop_requested()):
         try:
             record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb,
-                           stop_requested, encoder, cuda_decode)
+                           retention_days, stop_requested, encoder, cuda_decode)
             return
         except CameraInterrupted as interruption:
             if stop_requested and stop_requested():
@@ -512,7 +515,7 @@ def record(source, output, zone, min_area, ffmpeg, processor="auto", reserve_mb=
 
 
 def record_session(command, live, root, zone, min_area, ffmpeg, processor, reserve_mb,
-                   stop_requested, encoder="copy", cuda_decode=False):
+                   retention_days=7, stop_requested=None, encoder="copy", cuda_decode=False):
     reserve = reserve_mb * 1024 ** 2
     if shutil.disk_usage(root).free <= reserve:
         raise OSError(f"Free disk space is below the {reserve_mb} MiB reserve.")
@@ -538,6 +541,7 @@ def record_session(command, live, root, zone, min_area, ffmpeg, processor, reser
     capture_error = None
     try:
         archive = Archive(root, session, ffmpeg, zone, db)
+        cleanup_old_clips(root, retention_days, db=db)
         isolation = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
                      else {"start_new_session": True})
         proc = subprocess.Popen(command, cwd=session, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -554,7 +558,11 @@ def record_session(command, live, root, zone, min_area, ffmpeg, processor, reser
                                     args=(proc.stderr, stderr_rows), daemon=True)
             stderr_reader.start()
         last_segment_at = time.monotonic()
+        last_retention_check = time.monotonic()
         while True:
+            if time.monotonic() - last_retention_check >= 3600:
+                cleanup_old_clips(root, retention_days, db=db)
+                last_retention_check = time.monotonic()
             if stopping is None:
                 low_disk = shutil.disk_usage(root).free <= reserve
                 if low_disk or (stop_requested and stop_requested()):
@@ -662,6 +670,8 @@ def main():
     p.add_argument("--ffmpeg", default=os.environ.get("FFMPEG", "ffmpeg"))
     p.add_argument("--processor", choices=("auto", "gpu", "cpu"), default="auto")
     p.add_argument("--reserve-mb", type=int, default=256, help="Minimum free disk space to keep in MiB")
+    p.add_argument("--retention-days", type=int, default=7,
+                   help="Delete completed clips older than this many days; zero disables cleanup")
     p.add_argument("--preview-file", type=Path, help="Continuously update a latest JPEG for a live viewer")
     p.add_argument("--stop-file", type=Path, help="Finalize the recording when this file is created")
     args = p.parse_args()
@@ -670,6 +680,8 @@ def main():
         p.error("Use normalized, ordered zone corners and a positive minimum area")
     if args.reserve_mb < 0:
         p.error("--reserve-mb must be zero or greater")
+    if args.retention_days < 0:
+        p.error("--retention-days must be zero or greater")
     binary = shutil.which(args.ffmpeg)
     if not binary:
         p.error("FFmpeg is required on PATH or via --ffmpeg")
@@ -683,7 +695,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     try:
         record(source, args.output, args.zone, args.min_area, str(Path(binary).resolve()),
-               args.processor, args.reserve_mb,
+               args.processor, args.reserve_mb, retention_days=args.retention_days,
                stop_requested=lambda: stopped.is_set() or (args.stop_file and args.stop_file.exists()),
                preview_file=args.preview_file)
     except (OSError, ValueError, RuntimeError, av.FFmpegError) as error:

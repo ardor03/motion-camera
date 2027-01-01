@@ -62,6 +62,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(receiver[:2], [sys.executable, '-u'])
         self.assertEqual(Path(receiver[2]).name, 'receiver.py')
         self.assertEqual(receiver[receiver.index('--processor') + 1], 'gpu')
+        self.assertEqual(receiver[receiver.index('--retention-days') + 1], '7')
         self.assertNotIn('MOTION_CAMERA_URL', env)
         for source, url in [('rtsp', 'rtsp://user:password@camera/stream'),
                             ('mjpeg', 'https://user:password@camera/video')]:
@@ -83,6 +84,7 @@ class ControlTests(unittest.TestCase):
     def test_source_and_region_validation(self):
         for changes in ({'source': 'mjpeg', 'url': 'rtsp://cam/stream'}, {'port': '70000'},
                         {'bind': 'camera.local'}, {'min_area': 'nan'}, {'reserve_mb': '-1'},
+                        {'retention_days': '-1'},
                         {'source': 'rtsp', 'url': 'rtsp://cam/', 'zone': ('1', '0', '1', '1')}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 worker_command(dict(default_profile(), **changes), Path('stop'))
