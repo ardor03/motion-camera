@@ -314,6 +314,7 @@ button.secondary {{ background:transparent; color:var(--text); border:1px solid 
 <label>Recordings folder</label><input name="output" value="{esc(profile['output'])}">
 <div class="two"><div><label>Motion area (px²)</label><input name="min_area" value="{esc(profile['min_area'])}"></div>
 <div><label>Disk reserve (MiB)</label><input name="reserve_mb" value="{esc(profile['reserve_mb'])}"></div></div>
+<label>Keep recordings for (days)</label><input name="retention_days" type="number" min="0" step="1" value="{esc(profile['retention_days'])}">
 <div class="two"><div><label>Receiver bind address</label><input name="bind" value="{esc(profile['bind'])}"></div>
 <div><label>Receiver port</label><input name="port" value="{esc(profile['port'])}"></div></div>
 <label>Processor</label><select name="processor">{processor_options}</select>
@@ -452,7 +453,7 @@ class Server(ThreadingHTTPServer):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bind', default='127.0.0.1', help='Web interface bind address')
-    parser.add_argument('--port', type=int, default=8767, help='Web interface port')
+    parser.add_argument('--port', type=int, default=8768, help='Web interface port')
     parser.add_argument('--settings', type=Path, help='Settings JSON path')
     args = parser.parse_args(argv)
     path = args.settings or (Path(os.environ['XDG_CONFIG_HOME']) / 'motion-camera' / 'settings.json'

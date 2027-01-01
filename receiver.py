@@ -26,6 +26,7 @@ import av
 import cv2
 from events import Event, EventClock
 from recorder import Archive, Detector, Segment, processor_description, resolve_processor
+from retention import cleanup_old_clips
 
 MAX_BYTES = 4 * 1024 * 1024
 FULL = (0., 0., 1., 1.)
@@ -40,6 +41,7 @@ def validate_config(values):
     try:
         min_area = float(values["min_area"])
         reserve_mb = int(values["reserve_mb"])
+        retention_days = int(values.get("retention_days", 7))
         processor = str(values.get("processor", values.get("processing", "auto")))
     except (KeyError, TypeError, ValueError):
         raise ValueError("Invalid receiver configuration")
@@ -47,9 +49,11 @@ def validate_config(values):
         raise ValueError("Minimum moving area must be positive")
     if reserve_mb < 0:
         raise ValueError("Disk reserve cannot be negative")
+    if retention_days < 0:
+        raise ValueError("Retention days cannot be negative")
     if processor not in PROCESSING_MODES:
         raise ValueError("Unknown processing mode")
-    return dict(min_area=min_area, reserve_mb=reserve_mb,
+    return dict(min_area=min_area, reserve_mb=reserve_mb, retention_days=retention_days,
                 processor=processor, processing=processor)
 
 
@@ -219,12 +223,14 @@ class Stream:
 
 
 class Receiver:
-    def __init__(self, root, ffmpeg, min_area=45, reserve_mb=256, processor="auto"):
+    def __init__(self, root, ffmpeg, min_area=45, reserve_mb=256, processor="auto",
+                 retention_days=7):
         self.root, self.ffmpeg = Path(root).resolve(), ffmpeg
         (self.root / "clips").mkdir(parents=True, exist_ok=True)
         self.config_path = self.root / "settings.json"
         self.min_area, self.reserve_mb = min_area, reserve_mb
         self.reserve = reserve_mb * 1024**2
+        self.retention_days = retention_days
         self.processing = processor
         self.processor = resolve_processor(processor)
         self.lock = threading.RLock()
@@ -234,6 +240,8 @@ class Receiver:
         self.seq = self.end = -1
         self.last_seen = 0.
         self.stopped = False
+        self.next_retention_cleanup = time.monotonic()
+        cleanup_old_clips(self.root, self.retention_days)
         # Resume the last acknowledged active event from complete on-disk segments.
         for directory in (self.root / "phone-buffer").glob("*"):
             if not directory.is_dir() or not re.fullmatch("[0-9a-f]{32}", directory.name):
@@ -274,6 +282,15 @@ class Receiver:
             if self.stream and time.monotonic()-self.last_seen > 20:
                 diagnostics.log.warning("Camera idle timeout after seq=%s", self.seq)
                 self.close()
+
+    def cleanup_retention(self, force=False):
+        with self.lock:
+            now = time.monotonic()
+            if not force and now < self.next_retention_cleanup:
+                return
+            self.next_retention_cleanup = now + 3600
+            database = self.stream.db if self.stream else None
+            cleanup_old_clips(self.root, self.retention_days, db=database)
 
     def receive(self, owner, seq, begin, end, zone, data, want_preview=True):
         with self.lock:
@@ -334,6 +351,7 @@ class Receiver:
             self.min_area = config["min_area"]
             self.reserve_mb = config["reserve_mb"]
             self.reserve = config["reserve_mb"] * 1024**2
+            self.retention_days = config["retention_days"]
             self.processing = config["processor"]
             self.processor = processor
             if detector:
@@ -342,12 +360,14 @@ class Receiver:
         temp = self.config_path.with_suffix(".tmp")
         temp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         temp.replace(self.config_path)
+        self.cleanup_retention(force=True)
         return config
 
     def config(self):
         with self.lock:
             return dict(min_area=self.min_area, reserve_mb=self.reserve_mb,
-                        processor=self.processing, processing=self.processing)
+                        retention_days=self.retention_days, processor=self.processing,
+                        processing=self.processing)
 
     def snapshot(self):
         with self.lock:
@@ -436,6 +456,8 @@ label {{ display:block; color:var(--muted); font-size:13px; margin:14px 0 6px; }
 <input id="min_area" name="min_area" type="number" min="0.1" step="0.1" value="{config['min_area']}">
 <label for="reserve_mb">Disk reserve <span class="muted">(MiB)</span> {tooltip('Minimum free space kept on the recording disk. New segments stop when this reserve would be crossed. This is disk storage, not RAM or GPU memory.')}</label>
 <input id="reserve_mb" name="reserve_mb" type="number" min="0" step="1" value="{config['reserve_mb']}">
+<label for="retention_days">Keep recordings for <span class="muted">(days)</span> {tooltip('Completed clips older than this many days are deleted automatically. Set this to 0 to keep clips indefinitely.')}</label>
+<input id="retention_days" name="retention_days" type="number" min="0" step="1" value="{config['retention_days']}">
 <div class="actions"><button>Save settings</button><span class="muted">Active backend: <strong class="good">{snapshot['backend'].upper()}</strong></span></div></form></section>
 <section class="card wide"><h2>Storage</h2><div class="stats"><div class="stat"><span class="muted">Free space</span><strong>{byte_size(snapshot['disk_free'])}</strong></div><div class="stat"><span class="muted">Total space</span><strong>{byte_size(snapshot['disk_total'])}</strong></div><div class="stat"><span class="muted">Free percentage</span><strong>{disk_percent}%</strong></div></div></section>
 <section class="card wide"><h2>Recent events</h2><table><thead><tr><th>Clip</th><th>Captured range</th><th>Result</th></tr></thead><tbody>{event_rows}</tbody></table></section>
@@ -656,9 +678,10 @@ class Server(ThreadingHTTPServer):
     def service_actions(self):
         try:
             self.receiver.idle()
+            self.receiver.cleanup_retention()
         except Exception as exc:
-            diagnostics.failure("Idle session export", exc)
-            logging.exception("Could not finalize idle camera session. Keeping footage for recovery.")
+            diagnostics.failure("Receiver maintenance", exc)
+            logging.exception("Receiver maintenance failed; keeping footage for recovery.")
 
 
 def main():
@@ -668,13 +691,15 @@ def main():
     p.add_argument("--output", type=Path, default=Path("recordings"))
     p.add_argument("--min-area", type=float, default=45)
     p.add_argument("--reserve-mb", type=int, default=256)
+    p.add_argument("--retention-days", type=int, default=7)
     p.add_argument("--processor", choices=("gpu", "auto", "cpu"), default="auto")
     p.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
     diagnostics.start(args.output, "receiver")
     try:
         config = load_config(args.output / "settings.json", dict(
-            min_area=args.min_area, reserve_mb=args.reserve_mb, processor=args.processor))
+            min_area=args.min_area, reserve_mb=args.reserve_mb,
+            retention_days=args.retention_days, processor=args.processor))
     except ValueError as exc:
         p.error(str(exc))
     ffmpeg = shutil.which(os.environ.get("FFMPEG", "ffmpeg"))
@@ -693,7 +718,8 @@ def main():
     with Server((args.bind, args.port), Handler) as server:
         try:
             server.receiver = Receiver(args.output, ffmpeg, config["min_area"],
-                                       config["reserve_mb"], config["processor"])
+                                       config["reserve_mb"], config["processor"],
+                                       config["retention_days"])
         except RuntimeError as exc:
             p.exit(1, f"Recorder error: {exc}\n")
         try:

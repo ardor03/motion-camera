@@ -147,7 +147,7 @@ recordings/
 ├── events.sqlite3            saved-event index
 ├── logs/                     recorder, receiver, or supervisor logs
 ├── preview.jpg               live IP-camera preview, when enabled
-├── settings.json             receiver processing settings
+├── settings.json             receiver processing and retention settings
 ├── .pairing-key              reusable native-phone credential
 ├── buffer/<session>/         temporary standalone-recorder segments
 └── phone-buffer/<session>/   acknowledged Android segments
@@ -155,7 +155,7 @@ recordings/
 
 Standalone recorder sessions normally remove their temporary `buffer/<session>` directory when they finish cleanly. The native receiver keeps its acknowledged phone segments while a session or recoverable event needs them, then removes them after export.
 
-The desktop profile file is separate from the recording folder. It can contain camera URL credentials, so it is stored in a user-only configuration directory. The `.pairing-key` is also sensitive and should not be shared.
+The desktop profile file is separate from the recording folder. It can contain camera URL credentials, so it is stored in a user-only configuration directory. The `.pairing-key` is also sensitive and should not be shared. Completed clips are retained for seven days by default; configure the retention period in the control panel or set it to zero to disable automatic deletion. Retention uses the timestamp in the clip filename and does not remove temporary capture buffers.
 
 ## Important SQLite fields
 

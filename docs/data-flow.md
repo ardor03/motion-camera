@@ -7,6 +7,7 @@ This document follows the data itself: camera pixels, timestamps, motion decisio
 ```text
 camera -> H.264 segment -> Linux buffer -> decoded frames -> motion decision
        -> event timing -> FFmpeg clip -> clips/YYYY-MM-DD/timestamp.mp4 + SQLite row
+                                      -> retention cleanup after the configured age
 ```
 
 The system keeps two kinds of information together:

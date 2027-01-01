@@ -62,6 +62,7 @@ class ReceiverUiTests(unittest.TestCase):
         status, _, body = self.request("GET", "/api/status", cookie=cookie)
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["config"]["processing"], "auto")
+        self.assertEqual(json.loads(body)["config"]["retention_days"], 7)
 
         status, _, body = self.request("GET", "/", cookie=cookie)
         self.assertEqual(status, 200)
@@ -69,12 +70,14 @@ class ReceiverUiTests(unittest.TestCase):
 
         status, headers, _ = self.request("POST", "/settings", {
             "csrf": csrf, "processing": "cpu", "gpu_device": "0",
-            "min_area": "82.5", "reserve_mb": "512"}, cookie)
+            "min_area": "82.5", "reserve_mb": "512", "retention_days": "3"}, cookie)
         self.assertEqual(status, 303)
         self.assertEqual(headers["Location"], "/")
         self.assertEqual(self.server.receiver.min_area, 82.5)
         self.assertEqual(self.server.receiver.reserve_mb, 512)
+        self.assertEqual(self.server.receiver.retention_days, 3)
         self.assertEqual(json.loads((self.root / "settings.json").read_text())["processing"], "cpu")
+        self.assertEqual(json.loads((self.root / "settings.json").read_text())["retention_days"], 3)
 
     def test_date_folder_clip_is_served(self):
         relative = Path("clips/2026-12-26/2026-12-26_14-30-05-123456.mp4")

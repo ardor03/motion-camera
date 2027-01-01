@@ -37,7 +37,8 @@ SOURCES = {
 }
 PROCESSORS = {'gpu': 'GPU required', 'auto': 'Auto (GPU or CPU)', 'cpu': 'CPU only'}
 FULL = ('0', '0', '1', '1')
-FIELDS = ('source', 'url', 'username', 'password', 'output', 'bind', 'port', 'min_area', 'reserve_mb', 'processor')
+FIELDS = ('source', 'url', 'username', 'password', 'output', 'bind', 'port', 'min_area',
+          'reserve_mb', 'retention_days', 'processor')
 PAIRING_SECONDS = 600
 STOP_GRACE_SECONDS = 18
 
@@ -45,7 +46,8 @@ STOP_GRACE_SECONDS = 18
 def default_profile():
     return dict(source='android', url='', username='', password='',
                 output=str(Path.home() / 'Videos' / 'Motion Camera'),
-                bind='0.0.0.0', port='8766', zone=FULL, min_area='45', reserve_mb='256', processor='gpu')
+                bind='0.0.0.0', port='8766', zone=FULL, min_area='45', reserve_mb='256',
+                retention_days='7', processor='gpu')
 
 
 def settings_path():
@@ -142,17 +144,23 @@ def worker_command(profile, stop_file):
         raise ValueError('Choose a recordings folder.')
     output_path = Path(output).expanduser().absolute()
     try:
-        min_area, reserve = float(profile['min_area']), int(profile['reserve_mb'])
-    except ValueError:
-        raise ValueError('Enter a positive motion area and a whole number for disk reserve.') from None
-    if not math.isfinite(min_area) or min_area <= 0 or reserve < 0:
-        raise ValueError('Enter a positive motion area and a nonnegative disk reserve.')
+        min_area = float(profile['min_area'])
+        reserve = int(profile['reserve_mb'])
+        retention_days = int(profile['retention_days'])
+    except (TypeError, ValueError):
+        raise ValueError('Enter a positive motion area and whole numbers for disk reserve '
+                         'and retention.') from None
+    if (not math.isfinite(min_area) or min_area <= 0 or reserve < 0 or
+            retention_days < 0):
+        raise ValueError('Enter a positive motion area, a nonnegative disk reserve, '
+                         'and a nonnegative retention period.')
     processor = profile['processor']
     if processor not in PROCESSORS:
         raise ValueError('Choose a processor mode.')
     env = os.environ.copy()
     env.pop('MOTION_CAMERA_URL', None)
     common = ['--output', str(output_path), '--min-area', str(min_area), '--reserve-mb', str(reserve),
+              '--retention-days', str(retention_days),
               '--processor', processor, '--stop-file', str(stop_file)]
     command = [sys.executable, '-u']
     if source == 'android':
@@ -506,9 +514,10 @@ class CameraControl:
         ttk.Button(folder, text='Browse…', command=self.choose_folder).grid(row=0, column=1, padx=(7, 0))
         thresholds = ttk.Frame(storage)
         thresholds.grid(row=3, column=0, sticky='ew', pady=(3, 0))
-        thresholds.columnconfigure((0, 1), weight=1)
+        thresholds.columnconfigure((0, 1, 2), weight=1)
         self.field(thresholds, 'Motion area (px²)', 'min_area', 0, 0, (0, 10))
         self.field(thresholds, 'Disk reserve (MiB)', 'reserve_mb', 0, 1)
+        self.field(thresholds, 'Keep recordings (days)', 'retention_days', 0, 2)
         ttk.Label(storage, text='Processor').grid(row=4, column=0, sticky='w', pady=(7, 3))
         ttk.Combobox(storage, textvariable=self.inputs['processor'], values=list(PROCESSORS.values()),
                      state='readonly').grid(row=5, column=0, sticky='ew')
